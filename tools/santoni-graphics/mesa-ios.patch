@@ -54,8 +54,8 @@ index a656267..b5f2ca5 100644
  
     cache->name = name;
 +   cache->cached_bytes = 0;
-+   /* Tuned for Santoni/ugg 24 MiB wide GPU BO pool (ported from ios-sweet_k6a). */
-+   cache->cache_limit = (coarse ? 2u : 6u) * 1024u * 1024u;
++   /* Tuned for Santoni/ugg 64 MiB wide GPU BO pool (ported from ios-sweet_k6a). */
++   cache->cache_limit = (coarse ? 4u : 10u) * 1024u * 1024u;
     simple_mtx_init(&cache->lock, mtx_plain);
  
     /* OK, so power of two buckets was too wasteful of memory.

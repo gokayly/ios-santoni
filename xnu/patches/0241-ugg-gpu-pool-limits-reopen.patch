@@ -1,0 +1,261 @@
+Subject: [PATCH 0241] ugg/gpu: expand BO/IB/pool limits and allow clean session reopen
+
+Fix all four Adreno 505 GPU failures observed in v23 boot logs:
+1. Raise SGPU_GRAPHICS_IBS / SGPU_GRAPHICS_UAPI_IBS from 8 to 32 (fixes -E2BIG).
+2. Raise SGPU_GRAPHICS_BOS from 64 to 256 and SGPU_GRAPHICS_UAPI_HANDLES from 56 to 224,
+   and expand descriptor/raster range limits and SGPU_PM4_NODES (fixes -EIO/handle exhaustion).
+3. Expand wide GPU VM aperture from 32 MiB to 128 MiB (0x08000000) and public BO pool
+   from 24 MiB to 64 MiB (fixes BO pool exhaustion / backboardd OOM crash).
+4. Allow clean SantoniGraphics session reopen after clientClose() when not quarantined
+   and retained_pages == 0, reusing pre-allocated pools and resetting the fence page
+   (fixes backboardd respawn getting EAGL loader installed=0).
+
+diff --git a/bsd/dev/santoni_gpu_core.c b/bsd/dev/santoni_gpu_core.c
+index ca750a5..fcb8214 100644
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -3180,6 +3180,14 @@ void __attribute__((noinline)) sgpu_graphics_hw_invalidate(const void *address,u
+ {if(sgpu_graphics_hw_ready() && address && bytes)session_core.ops.invalidate(session_core.ops.ctx,address,bytes);}
+ void __attribute__((noinline)) sgpu_graphics_hw_invalidate_fence(void)
+ {if(sgpu_graphics_hw_ready())session_core.ops.invalidate(session_core.ops.ctx,sgpu_graphics_hw_fence_va(),64);}
++void __attribute__((noinline)) sgpu_graphics_hw_reset_fence(void)
++{
++    if(sgpu_graphics_hw_ready() && !sgpu_graphics_hw.pending) {
++        uint8_t *fence=sgpu_graphics_hw_fence_va();
++        *(volatile uint32_t *)(void *)fence=0;
++        session_core.ops.clean(session_core.ops.ctx,fence,64);
++    }
++}
+ uint32_t __attribute__((noinline)) sgpu_graphics_hw_fence(void)
+ {return sgpu_graphics_hw_ready()?*(volatile uint32_t *)(void *)sgpu_graphics_hw_fence_va():~0u;}
+ bool __attribute__((noinline)) sgpu_graphics_hw_faulted(void)
+diff --git a/bsd/dev/santoni_gpu_descriptors.c b/bsd/dev/santoni_gpu_descriptors.c
+index a6cf0b8..f91dac6 100644
+--- a/bsd/dev/santoni_gpu_descriptors.c
++++ b/bsd/dev/santoni_gpu_descriptors.c
+@@ -3,6 +3,7 @@
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ #define SGPU_DESCRIPTOR_FN __attribute__((noinline))
+ #include "santoni_gpu_descriptor_fields.h"
++#include "santoni_gpu_graphics.h"
+ static bool SGPU_DESCRIPTOR_FN sgpu_tex_fmt_info(uint32_t fmt,uint32_t *bw,uint32_t *bh,uint32_t *bb)
+ {
+     *bw=1u;*bh=1u;
+@@ -46,7 +47,7 @@ bool SGPU_DESCRIPTOR_FN sgpu_sampler_subset(const uint32_t *words,uint32_t count
+ bool SGPU_DESCRIPTOR_FN sgpu_texture_subset(const uint32_t *words,uint32_t count,const struct sgpu_descriptor_range *ranges,uint32_t nr,
+     struct sgpu_texture_result *result)
+ {
+-    if(!words || ((uintptr_t)words&3) || count!=12 || !ranges || !nr || nr>64 || !result)return false;
++    if(!words || ((uintptr_t)words&3) || count!=12 || !ranges || !nr || nr>SGPU_GRAPHICS_BOS || !result)return false;
+     uint32_t bw=1u,bh=1u,bb=0u;
+     if(D_TEX_TILE_MODE(words) || D_TEX_SAMPLES(words) ||
+         !sgpu_tex_fmt_info(D_TEX_FMT(words),&bw,&bh,&bb) ||
+diff --git a/bsd/dev/santoni_gpu_graphics.c b/bsd/dev/santoni_gpu_graphics.c
+index b9e7d79..31ce5c9 100644
+--- a/bsd/dev/santoni_gpu_graphics.c
++++ b/bsd/dev/santoni_gpu_graphics.c
+@@ -9,7 +9,7 @@
+ #define CLIENT_PTE_RO (CLIENT_PTE_FLAGS|(3ull<<6))
+ #define CLIENT_PTE_RW (CLIENT_PTE_FLAGS|(1ull<<6))
+ #define CLIENT_FN __attribute__((noinline))
+-_Static_assert(SGPU_GRAPHICS_WIDE_VA==0x02000000u,"separate Santoni guest VA");
++_Static_assert(SGPU_GRAPHICS_WIDE_VA==0x08000000u,"separate Santoni guest VA");
+ _Static_assert(SGPU_GRAPHICS_MAX_PAGES+SGPU_GRAPHICS_BOS+1u<=SGPU_GRAPHICS_WIDE_PAGES,"owned buffers and guards fit");
+ 
+ static bool CLIENT_FN sgpu_graphics_admitted(const struct sgpu_graphics *c, uint64_t owner)
+@@ -229,10 +229,11 @@ uint32_t CLIENT_FN sgpu_graphics_submit(struct sgpu_graphics *c, uint64_t owner,
+     if (!sgpu_graphics_admitted(c,owner) || c->active || !ibs || !handles || !ni ||
+         ni>SGPU_GRAPHICS_IBS || !nb || nb>SGPU_GRAPHICS_BOS-SGPU_GRAPHICS_IBS || c->submitted==UINT32_MAX) return 0;
+     if (!c->ops.ready(c->ops.ctx)) {sgpu_graphics_fail(c,SG_GRAPHICS_OFF);return 0;}
+-    struct sgpu_graphics_ib input[SGPU_GRAPHICS_IBS];uint32_t ids[SGPU_GRAPHICS_BOS];
+-    struct sgpu_graphics_range ranges[SGPU_GRAPHICS_BOS];
++    struct sgpu_graphics_ib input[SGPU_GRAPHICS_IBS];
++    uint32_t *ids=c->submit_ids;
++    struct sgpu_graphics_range *ranges=c->submit_ranges;
+     struct sgpu_graphics_command commands[SGPU_GRAPHICS_IBS];
+-    struct sgpu_graphics_snapshot snapshots[SGPU_GRAPHICS_IBS];
++    struct sgpu_graphics_snapshot *snapshots=c->submit_snapshots;
+     uint32_t snapshot_sources[SGPU_GRAPHICS_IBS],command_snapshot[SGPU_GRAPHICS_IBS];
+     memcpy(input,ibs,ni*sizeof(input[0]));memcpy(ids,handles,nb*sizeof(ids[0]));
+     for (uint32_t i=0;i<nb;i++) {
+diff --git a/bsd/dev/santoni_gpu_graphics.h b/bsd/dev/santoni_gpu_graphics.h
+index 323cdb2..2099e77 100644
+--- a/bsd/dev/santoni_gpu_graphics.h
++++ b/bsd/dev/santoni_gpu_graphics.h
+@@ -5,8 +5,8 @@
+ 
+ /* Engineering limits within the existing programmed Santoni eight-MiB window.
+  * These are not A530 limits or hardware throughput measurements. */
+-#define SGPU_GRAPHICS_BOS 64u
+-#define SGPU_GRAPHICS_IBS 8u
++#define SGPU_GRAPHICS_BOS 256u
++#define SGPU_GRAPHICS_IBS 32u
+ #define SGPU_GRAPHICS_IB_BYTES (16u*SGPU_PAGE)
+ #define SGPU_GRAPHICS_PAGES SGPU_RENDER_LIVE_PAGES
+ #define SGPU_GRAPHICS_VM_LEGACY 0u
+@@ -14,13 +14,13 @@
+ /* Engineering guest-VA geometry derived from the programmed Santoni4K,
+  * 512-entry L3/2MiB L2 layout. Not a physical/TZ/DTS allocation. Retain
+  * the tested8MiB render aperture and all SGPU_RENDER_* limits unchanged. */
+-#define SGPU_GRAPHICS_WIDE_BYTES (32u*1024u*1024u)
++#define SGPU_GRAPHICS_WIDE_BYTES (128u*1024u*1024u)
+ #define SGPU_GRAPHICS_WIDE_VA ((SGPU_RENDER_VA+SGPU_RENDER_MAX_PAGES*SGPU_PAGE+SGPU_GRAPHICS_WIDE_BYTES-1)&~(SGPU_GRAPHICS_WIDE_BYTES-1))
+ #define SGPU_GRAPHICS_WIDE_PAGES (SGPU_GRAPHICS_WIDE_BYTES/SGPU_PAGE)
+ #define SGPU_GRAPHICS_PRIVATE_PAGES (SGPU_GRAPHICS_IBS*SGPU_GRAPHICS_IB_BYTES/SGPU_PAGE)
+-#define SGPU_GRAPHICS_WIDE_PUBLIC_PAGES (24u*1024u*1024u/SGPU_PAGE)
++#define SGPU_GRAPHICS_WIDE_PUBLIC_PAGES (64u*1024u*1024u/SGPU_PAGE)
+ #define SGPU_GRAPHICS_MAX_PAGES (SGPU_GRAPHICS_WIDE_PUBLIC_PAGES+SGPU_GRAPHICS_PRIVATE_PAGES)
+-#define SGPU_GRAPHICS_WIDE_BO_BYTES (8u*1024u*1024u)
++#define SGPU_GRAPHICS_WIDE_BO_BYTES (16u*1024u*1024u)
+ #define SGPU_GRAPHICS_RO 1u
+ #define SGPU_GRAPHICS_RW 2u
+ #define SGPU_GRAPHICS_WAIT_READS 2001u
+@@ -107,6 +107,9 @@ struct sgpu_graphics {
+     uint32_t va_base,va_pages,physical_pages,bo_bytes;
+     uint32_t next_handle, submitted, completed, active, error, retained_pages;
+     uint32_t snapshots[SGPU_GRAPHICS_IBS], snapshot_count;
++    uint32_t submit_ids[SGPU_GRAPHICS_BOS];
++    struct sgpu_graphics_range submit_ranges[SGPU_GRAPHICS_BOS];
++    struct sgpu_graphics_snapshot submit_snapshots[SGPU_GRAPHICS_IBS];
+     bool initialized, closed, quarantined;
+ };
+ bool sgpu_graphics_init(struct sgpu_graphics *, uint64_t, const struct sgpu_graphics_ops *);
+diff --git a/bsd/dev/santoni_gpu_graphics_hw.h b/bsd/dev/santoni_gpu_graphics_hw.h
+index eabce26..6389b4e 100644
+--- a/bsd/dev/santoni_gpu_graphics_hw.h
++++ b/bsd/dev/santoni_gpu_graphics_hw.h
+@@ -22,6 +22,7 @@ uint64_t sgpu_graphics_hw_fence_pa(void);
+ void sgpu_graphics_hw_clean(const void *,uint32_t);
+ void sgpu_graphics_hw_invalidate(const void *,uint32_t);
+ void sgpu_graphics_hw_invalidate_fence(void);
++void sgpu_graphics_hw_reset_fence(void);
+ uint32_t sgpu_graphics_hw_fence(void);
+ bool sgpu_graphics_hw_faulted(void);
+ bool sgpu_graphics_hw_idle(void);
+diff --git a/bsd/dev/santoni_gpu_graphics_uapi.h b/bsd/dev/santoni_gpu_graphics_uapi.h
+index 405330d..abe245b 100644
+--- a/bsd/dev/santoni_gpu_graphics_uapi.h
++++ b/bsd/dev/santoni_gpu_graphics_uapi.h
+@@ -2,8 +2,8 @@
+ #define SANTONI_GPU_GRAPHICS_UAPI_H
+ #include <stdint.h>
+ #define SGPU_GRAPHICS_UAPI_VERSION 1u
+-#define SGPU_GRAPHICS_UAPI_IBS 8u
+-#define SGPU_GRAPHICS_UAPI_HANDLES 56u
++#define SGPU_GRAPHICS_UAPI_IBS 32u
++#define SGPU_GRAPHICS_UAPI_HANDLES 224u
+ enum sgpu_graphics_selector { SG_GFX_INFO,SG_GFX_NEW,SG_GFX_FREE,SG_GFX_BO_INFO,
+     SG_GFX_SUBMIT,SG_GFX_WAIT,SG_GFX_CPU_PREP,SG_GFX_CLOSE,SG_GFX_RENDERER_STATUS };
+ /* Explicit connection roles. Legacy/admin role0 keeps its v1 behavior.
+diff --git a/bsd/dev/santoni_gpu_pm4.h b/bsd/dev/santoni_gpu_pm4.h
+index 83008d4..6783c1c 100644
+--- a/bsd/dev/santoni_gpu_pm4.h
++++ b/bsd/dev/santoni_gpu_pm4.h
+@@ -3,7 +3,7 @@
+ #define SANTONI_GPU_PM4_H
+ #include "santoni_gpu_graphics.h"
+ #define SGPU_PM4_DEPTH 8u
+-#define SGPU_PM4_NODES 512u
++#define SGPU_PM4_NODES 1024u
+ #define SGPU_PM4_WORDS (SGPU_GRAPHICS_IBS*SGPU_GRAPHICS_IB_BYTES/4u)
+ #define SGPU_PM4_STATE_SPANS 128u /* bounded shader/state graph; no heap allocation */
+ #define SGPU_PM4_RULES 512u /* bounded closed A505 raster inventory, not arbitrary register access */
+diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
+index 6d11f93..55d75ae 100644
+--- a/bsd/dev/santoni_gpu_raster.c
++++ b/bsd/dev/santoni_gpu_raster.c
+@@ -492,7 +492,7 @@ void SGPU_RASTER_FN sgpu_raster_policy(struct sgpu_raster_context *c,struct sgpu
+ }
+ bool SGPU_RASTER_FN sgpu_raster_init(struct sgpu_raster_context *c,const struct sgpu_graphics_range *ranges,uint32_t count)
+ {
+-    if(!c || !ranges || !count || count>64)return false;
++    if(!c || !ranges || !count || count>SGPU_GRAPHICS_BOS)return false;
+     memset(c,0,sizeof(*c));c->ranges=ranges;c->range_count=count;
+     for(uint32_t i=0;i<count;i++) {
+         if(!ranges[i].handle || !ranges[i].bytes || (ranges[i].flags!=SGPU_GRAPHICS_RO && ranges[i].flags!=SGPU_GRAPHICS_RW))
+diff --git a/bsd/dev/santoni_gpu_raster.h b/bsd/dev/santoni_gpu_raster.h
+index c31bf45..95c23a8 100644
+--- a/bsd/dev/santoni_gpu_raster.h
++++ b/bsd/dev/santoni_gpu_raster.h
+@@ -15,7 +15,7 @@ enum sgpu_raster_error { RASTER_OK,RASTER_INPUT,RASTER_REGISTER,RASTER_SHADER,RA
+     RASTER_TARGET,RASTER_VERTEX,RASTER_CONSTANT,RASTER_DESCRIPTOR,RASTER_CONFIG,RASTER_CONTROL };
+ struct sgpu_raster_context {
+     const struct sgpu_graphics_range *ranges;uint32_t range_count;
+-    struct sgpu_descriptor_range readable[64];
++    struct sgpu_descriptor_range readable[SGPU_GRAPHICS_BOS];
+     uint32_t registers[RASTER_MAX_REGS];bool seen[RASTER_MAX_REGS];
+     struct sgpu_raster_stage stage[2];
+     uint64_t vs_inputs[4];
+diff --git a/bsd/dev/santoni_gpu_vm.c b/bsd/dev/santoni_gpu_vm.c
+index ad81d6c..678aad8 100644
+--- a/bsd/dev/santoni_gpu_vm.c
++++ b/bsd/dev/santoni_gpu_vm.c
+@@ -4,7 +4,7 @@
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ #define GVM_FN __attribute__((noinline))
+ _Static_assert(SGPU_PAGE==4096,"actual Santoni4K geometry");
+-_Static_assert(GVM_BASE==0x02000000u && GVM_L2_FIRST+GVM_L3_PAGES<=512,"32-bit L2 aperture");
++_Static_assert(GVM_BASE==0x08000000u && GVM_L2_FIRST+GVM_L3_PAGES<=512,"32-bit L2 aperture");
+ static bool GVM_FN gvm_fail(struct gvm *v,uint32_t error) {if(!v->error)v->error=error;return false;}
+ static bool GVM_FN gvm_memory_valid(struct gvm *v,const struct gvm_memory *m,const struct gvm_ops *ops)
+ {
+diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+index c20d18d..ab8a7fa 100644
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -294,12 +294,16 @@ bool SantoniGraphicsClient::initWithTask(task_t owner,void *security,UInt32 type
+     if (!gfx.claimed && santoni_gpu_graphics_worker_ready() && sgpu_graphics_hw_ready()) {
+         gfx.claimed=true;gfx.owner=owner;task_reference(owner);
+         uint32_t profile=sgpu_graphics_hw_vm_profile();
+-        uint32_t public_pages=profile==SGPU_GRAPHICS_VM_WIDE?SGPU_GRAPHICS_WIDE_PUBLIC_PAGES:GFX_PUBLIC_PAGES;
+-        bool pools=profile<=SGPU_GRAPHICS_VM_WIDE && gfx_pool_init(&gfx.user,public_pages,true) && gfx_pool_init(&gfx.commands,GFX_PRIVATE_PAGES,false);
+-        if (pools) for (uint32_t i=0;i<gfx.user.pages;i++) for (uint32_t j=0;j<gfx.commands.pages;j++)
+-            if (gfx.user.pa[i]==gfx.commands.pa[j]) pools=false;
+-        gfx.pools_ready=pools;
++        bool pools=gfx.pools_ready;
++        if (!pools) {
++            uint32_t public_pages=profile==SGPU_GRAPHICS_VM_WIDE?SGPU_GRAPHICS_WIDE_PUBLIC_PAGES:GFX_PUBLIC_PAGES;
++            pools=profile<=SGPU_GRAPHICS_VM_WIDE && gfx_pool_init(&gfx.user,public_pages,true) && gfx_pool_init(&gfx.commands,GFX_PRIVATE_PAGES,false);
++            if (pools) for (uint32_t i=0;i<gfx.user.pages;i++) for (uint32_t j=0;j<gfx.commands.pages;j++)
++                if (gfx.user.pa[i]==gfx.commands.pa[j]) pools=false;
++            gfx.pools_ready=pools;
++        }
+         if (pools) {
++            sgpu_graphics_hw_reset_fence();
+             sgpu_graphics_ops ops={};ops.fence_pa=sgpu_graphics_hw_fence_pa();ops.vm_profile=profile;
+             gfx.policy.vm_profile=profile;
+             ops.ready=gfx_ready;ops.allocate=gfx_allocate;ops.release=gfx_release;ops.page_pa=gfx_page_pa;
+@@ -319,7 +323,14 @@ IOReturn SantoniGraphicsClient::clientClose()
+     task_t held=nullptr;IOLockLock(gfx.lock);
+     if (!fClosed) {
+         if(fObserver) {held=fTask;fTask=nullptr;}
+-        else sgpu_graphics_close(&gfx.core,(uint64_t)(uintptr_t)fTask);
++        else {
++            bool clean=sgpu_graphics_close(&gfx.core,(uint64_t)(uintptr_t)fTask);
++            if (clean && !gfx.core.quarantined && gfx.core.retained_pages==0 && fTask==gfx.owner) {
++                memset(&gfx.core,0,sizeof(gfx.core));
++                held=gfx.owner;gfx.owner=nullptr;gfx.claimed=false;
++            }
++            fTask=nullptr;
++        }
+         fClosed=true;
+     }
+     IOLockUnlock(gfx.lock);
+@@ -444,8 +455,15 @@ IOReturn SantoniGraphicsClient::externalMethod(uint32_t selector,IOExternalMetho
+             bool idle=!gfx.core.active || sgpu_graphics_wait(&gfx.core,owner,gfx.core.active);
+             if(idle && sgpu_graphics_cpu(&gfx.core,owner,(uint32_t)arg,0,info.bytes,&alias))result=kIOReturnSuccess;
+         }break;
+-    case SG_GFX_CLOSE:
+-        sgpu_graphics_close(&gfx.core,owner);fClosed=true;result=kIOReturnSuccess;break;
++    case SG_GFX_CLOSE: {
++        bool clean=sgpu_graphics_close(&gfx.core,owner);fClosed=true;result=kIOReturnSuccess;
++        if (clean && !gfx.core.quarantined && gfx.core.retained_pages==0 && fTask==gfx.owner) {
++            memset(&gfx.core,0,sizeof(gfx.core));
++            task_t released=gfx.owner;gfx.owner=nullptr;gfx.claimed=false;fTask=nullptr;
++            IOLockUnlock(gfx.lock);task_deallocate(released);return result;
++        }
++        break;
++    }
+     }
+     if(result==kIOReturnSuccess && out)memcpy(a->scalarOutput,output,out*sizeof(output[0]));
+     IOLockUnlock(gfx.lock);return result;

@@ -132,7 +132,7 @@ int sgfx_msm_command(struct sgfx_client *c,unsigned long index,void *data,size_t
         if(!nr)return -EINVAL;
         struct sgfx_command_result result;
         uint32_t sequence=sgfx_submit_commands(c,roots,nr,handles,p->nr_bos,&result);
-        if(!sequence)return result.error==SGFX_CMD_LIMIT?-E2BIG:result.error==SGFX_CMD_IO?-EIO:-EINVAL;
+        if(!sequence)return result.error==SGFX_CMD_LIMIT?-E2BIG:result.error==SGFX_CMD_MEMORY?-ENOMEM:result.error==SGFX_CMD_IO?-EIO:-EINVAL;
         p->fence=sequence;return 0;
     }
     default:return -EOPNOTSUPP;

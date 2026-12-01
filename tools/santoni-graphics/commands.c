@@ -2,7 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #define CMD_DEPTH 8u
-#define CMD_NODES 512u
+#define CMD_NODES 1024u
 struct command_copy {
     struct sgfx_bo *source,*mirror;
     uint32_t *words;
@@ -258,7 +258,7 @@ uint32_t sgfx_submit_commands(struct sgfx_client *c,const struct sgpu_graphics_w
     result->command_buffers=w->copy_count;result->roots=count;
     for(unsigned i=0;i<w->copy_count;i++) {
         w->copy[i].mirror=sgfx_new(c,w->copy[i].mirror_bytes,SGFX_READ);
-        if(!w->copy[i].mirror) {command_fail(w,SGFX_CMD_IO);goto done;}
+        if(!w->copy[i].mirror) {command_fail(w,c->failed?SGFX_CMD_IO:SGFX_CMD_MEMORY);goto done;}
         ids[nh+i]=w->copy[i].mirror->handle;
     }
     for(unsigned i=0;i<w->relocs;i++)*w->reloc[i].low=(w->copy[w->reloc[i].copy].mirror->gpu_va+w->reloc[i].offset)|w->reloc[i].flags;

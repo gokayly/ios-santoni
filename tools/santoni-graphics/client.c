@@ -1,7 +1,7 @@
 #include "client.h"
 #include <limits.h>
 #include <string.h>
-_Static_assert(sizeof(struct sgpu_graphics_wire_submit)==336,"graphics submit wire ABI must remain pointer-free v1");
+_Static_assert(sizeof(struct sgpu_graphics_wire_submit)==1296,"graphics submit wire ABI must remain pointer-free v1");
 static bool live(const struct sgfx_client *c)
 {return c && c->initialized && !c->failed && !c->closed;}
 static bool failed(struct sgfx_client *c) {c->failed=true;return false;}
@@ -31,7 +31,7 @@ struct sgfx_bo *sgfx_new(struct sgfx_client *c,uint32_t bytes,uint32_t flags)
     unsigned slot=0;while(slot<SGPU_GRAPHICS_UAPI_HANDLES && c->bo[slot].handle)slot++;
     if(slot==SGPU_GRAPHICS_UAPI_HANDLES)return NULL;
     uint64_t input[2]={bytes,flags},output[4]={};
-    if(!call(c,SG_GFX_NEW,input,2,output,4,NULL,0))return NULL;
+    if(!c->transport.call(c->transport.context,SG_GFX_NEW,input,2,output,4,NULL,0))return NULL;
     uint64_t page=c->info[1],rounded=((uint64_t)bytes+page-1)&~(page-1);
     if(!output[0] || output[0]>UINT32_MAX || lookup(c,(uint32_t)output[0]) || output[3]!=output[0] ||
         output[2]!=bytes || output[1]<c->info[4]+page || output[1]>c->info[4]+c->info[5]-rounded-page ||
@@ -91,7 +91,7 @@ uint32_t sgfx_submit(struct sgfx_client *c,const struct sgpu_graphics_wire_ib *i
     struct sgpu_graphics_wire_submit wire={0};wire.version=SGPU_GRAPHICS_UAPI_VERSION;wire.ibs=ni;wire.handles=nb;
     memcpy(wire.ib,ibs,ni*sizeof(*ibs));memcpy(wire.handle,handles,nb*sizeof(*handles));
     uint64_t output=0;
-    if(!call(c,SG_GFX_SUBMIT,NULL,0,&output,1,&wire,sizeof(wire)))return 0;
+    if(!c->transport.call(c->transport.context,SG_GFX_SUBMIT,NULL,0,&output,1,&wire,sizeof(wire)))return 0;
     if(output!=c->submitted+1ull) {failed(c);return 0;}
     c->submitted=(uint32_t)output;return c->submitted;
 }
