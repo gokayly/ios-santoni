@@ -11,7 +11,7 @@ Fix all four Adreno 505 GPU failures observed in v23 boot logs:
    (fixes backboardd respawn getting EAGL loader installed=0).
 
 diff --git a/bsd/dev/santoni_gpu_core.c b/bsd/dev/santoni_gpu_core.c
-index ca750a5..fcb8214 100644
+index ca750a5..f6197f2 100644
 --- a/bsd/dev/santoni_gpu_core.c
 +++ b/bsd/dev/santoni_gpu_core.c
 @@ -3180,6 +3180,14 @@ void __attribute__((noinline)) sgpu_graphics_hw_invalidate(const void *address,u
@@ -29,8 +29,19 @@ index ca750a5..fcb8214 100644
  uint32_t __attribute__((noinline)) sgpu_graphics_hw_fence(void)
  {return sgpu_graphics_hw_ready()?*(volatile uint32_t *)(void *)sgpu_graphics_hw_fence_va():~0u;}
  bool __attribute__((noinline)) sgpu_graphics_hw_faulted(void)
+@@ -3230,8 +3238,8 @@ bool __attribute__((noinline)) sgpu_graphics_hw_publish(const struct sgpu_graphi
+     if (!sgpu_graphics_hw_tables() || !sgpu_graphics_hw_state(previous,0,0x1127,0) ||
+         !sgpu_graphics_hw_tables()) {sgpu_graphics_hw_fail(SG_BAD_MEMORY);goto done;}
+     if (!checked_write32(p,SG_GPU,SG_RB_WPTR,~0u,pos+n) ||
+-        !poll(p,SG_GPU,SG_RB_RPTR,~0u,pos+n,POLL_US) ||
+-        !poll(p,SG_GPU,SG_STATUS,SG_BUSY_MASK,0,POLL_US)) {sgpu_graphics_hw_fail(SG_COMMAND_TIMEOUT);goto done;}
++        !poll(p,SG_GPU,SG_RB_RPTR,~0u,pos+n,3000000u) ||
++        !poll(p,SG_GPU,SG_STATUS,SG_BUSY_MASK,0,3000000u)) {sgpu_graphics_hw_fail(SG_COMMAND_TIMEOUT);goto done;}
+     ok=true;
+ done:
+     p->report=saved;return ok;
 diff --git a/bsd/dev/santoni_gpu_descriptors.c b/bsd/dev/santoni_gpu_descriptors.c
-index a6cf0b8..d3cc74f 100644
+index a6cf0b8..20b1791 100644
 --- a/bsd/dev/santoni_gpu_descriptors.c
 +++ b/bsd/dev/santoni_gpu_descriptors.c
 @@ -3,6 +3,7 @@
@@ -41,7 +52,33 @@ index a6cf0b8..d3cc74f 100644
  static bool SGPU_DESCRIPTOR_FN sgpu_tex_fmt_info(uint32_t fmt,uint32_t *bw,uint32_t *bh,uint32_t *bb)
  {
      *bw=1u;*bh=1u;
-@@ -35,7 +36,7 @@ bool SGPU_DESCRIPTOR_FN sgpu_sampler_subset(const uint32_t *words,uint32_t count
+@@ -24,9 +25,23 @@ static bool SGPU_DESCRIPTOR_FN sgpu_tex_fmt_info(uint32_t fmt,uint32_t *bw,uint3
+         *bb=16u;return true;
+     case 0xadu:case 0xaeu:case 0xafu:case 0xb0u:case 0xb2u:case 0xb3u:case 0xb7u:case 0xb8u:
+         *bw=4u;*bh=4u;*bb=8u;return true;
+-    case 0xabu:case 0xacu:case 0xb1u:case 0xb4u:case 0xb5u:case 0xbbu:case 0xbcu:
+-    case 0xbeu:case 0xbfu:case 0xc0u:
++    case 0xabu:case 0xacu:case 0xb1u:case 0xb4u:case 0xb5u:case 0xb9u:case 0xbau:case 0xbbu:case 0xbcu:
++    case 0xbdu:case 0xbeu:case 0xbfu:case 0xc0u:
+         *bw=4u;*bh=4u;*bb=16u;return true;
++    case 0xc1u:*bw=4u;*bh=4u;*bb=16u;return true;
++    case 0xc2u:*bw=5u;*bh=4u;*bb=16u;return true;
++    case 0xc3u:*bw=5u;*bh=5u;*bb=16u;return true;
++    case 0xc4u:*bw=6u;*bh=5u;*bb=16u;return true;
++    case 0xc5u:*bw=6u;*bh=6u;*bb=16u;return true;
++    case 0xc6u:*bw=8u;*bh=5u;*bb=16u;return true;
++    case 0xc7u:*bw=8u;*bh=6u;*bb=16u;return true;
++    case 0xc8u:*bw=8u;*bh=8u;*bb=16u;return true;
++    case 0xc9u:*bw=10u;*bh=5u;*bb=16u;return true;
++    case 0xcau:*bw=10u;*bh=6u;*bb=16u;return true;
++    case 0xcbu:*bw=10u;*bh=8u;*bb=16u;return true;
++    case 0xccu:*bw=10u;*bh=10u;*bb=16u;return true;
++    case 0xcdu:*bw=12u;*bh=10u;*bb=16u;return true;
++    case 0xceu:*bw=12u;*bh=12u;*bb=16u;return true;
+     default:return false;
+     }
+ }
+@@ -35,7 +50,7 @@ bool SGPU_DESCRIPTOR_FN sgpu_sampler_subset(const uint32_t *words,uint32_t count
      if(!words || ((uintptr_t)words&3) || count!=4 || words[3])return false;
      /* Pure filter/wrap/LOD parameters; disallow border color offsets unless zeroed. */
      if((words[0]&~UINT32_C(0xfff9ffff)) || (words[1]&~UINT32_C(0xffffff7e)) ||
@@ -50,7 +87,7 @@ index a6cf0b8..d3cc74f 100644
          D_SAMP_WRAP_S(words)>4 || D_SAMP_WRAP_S(words)==3 ||
          D_SAMP_WRAP_T(words)>4 || D_SAMP_WRAP_T(words)==3 ||
          D_SAMP_WRAP_R(words)>4 || D_SAMP_WRAP_R(words)==3 ||
-@@ -46,7 +47,7 @@ bool SGPU_DESCRIPTOR_FN sgpu_sampler_subset(const uint32_t *words,uint32_t count
+@@ -46,7 +61,7 @@ bool SGPU_DESCRIPTOR_FN sgpu_sampler_subset(const uint32_t *words,uint32_t count
  bool SGPU_DESCRIPTOR_FN sgpu_texture_subset(const uint32_t *words,uint32_t count,const struct sgpu_descriptor_range *ranges,uint32_t nr,
      struct sgpu_texture_result *result)
  {
@@ -60,7 +97,7 @@ index a6cf0b8..d3cc74f 100644
      if(D_TEX_TILE_MODE(words) || D_TEX_SAMPLES(words) ||
          !sgpu_tex_fmt_info(D_TEX_FMT(words),&bw,&bh,&bb) ||
 diff --git a/bsd/dev/santoni_gpu_graphics.c b/bsd/dev/santoni_gpu_graphics.c
-index b9e7d79..31ce5c9 100644
+index b9e7d79..24e7cbf 100644
 --- a/bsd/dev/santoni_gpu_graphics.c
 +++ b/bsd/dev/santoni_gpu_graphics.c
 @@ -9,7 +9,7 @@
@@ -87,8 +124,17 @@ index b9e7d79..31ce5c9 100644
      uint32_t snapshot_sources[SGPU_GRAPHICS_IBS],command_snapshot[SGPU_GRAPHICS_IBS];
      memcpy(input,ibs,ni*sizeof(input[0]));memcpy(ids,handles,nb*sizeof(ids[0]));
      for (uint32_t i=0;i<nb;i++) {
+@@ -329,7 +330,7 @@ bool CLIENT_FN sgpu_graphics_wait(struct sgpu_graphics *c, uint64_t owner, uint3
+         if (c->ops.faulted(c->ops.ctx)) return sgpu_graphics_fail(c,SG_GRAPHICS_FAULT);
+         if (fence>c->active) return sgpu_graphics_fail(c,SG_GRAPHICS_FENCE);
+         uint64_t now=c->ops.now_us(c->ops.ctx);
+-        if (now<start || now-start>=SGPU_RENDER_WAIT_US) return sgpu_graphics_fail(c,SG_GRAPHICS_TIMEOUT);
++        if (now<start || now-start>=3000000u) return sgpu_graphics_fail(c,SG_GRAPHICS_TIMEOUT);
+         if (fence==c->active && c->ops.idle(c->ops.ctx)) {
+             for (unsigned j=0;j<SGPU_GRAPHICS_BOS;j++) if (c->bo[j].live && c->bo[j].last_sequence==sequence) {
+                 if (!sgpu_graphics_bo_valid(c,&c->bo[j])) return false;
 diff --git a/bsd/dev/santoni_gpu_graphics.h b/bsd/dev/santoni_gpu_graphics.h
-index 323cdb2..a6f4f8d 100644
+index 323cdb2..74783ed 100644
 --- a/bsd/dev/santoni_gpu_graphics.h
 +++ b/bsd/dev/santoni_gpu_graphics.h
 @@ -5,8 +5,8 @@
@@ -102,7 +148,7 @@ index 323cdb2..a6f4f8d 100644
  #define SGPU_GRAPHICS_IB_BYTES (16u*SGPU_PAGE)
  #define SGPU_GRAPHICS_PAGES SGPU_RENDER_LIVE_PAGES
  #define SGPU_GRAPHICS_VM_LEGACY 0u
-@@ -14,13 +14,13 @@
+@@ -14,16 +14,16 @@
  /* Engineering guest-VA geometry derived from the programmed Santoni4K,
   * 512-entry L3/2MiB L2 layout. Not a physical/TZ/DTS allocation. Retain
   * the tested8MiB render aperture and all SGPU_RENDER_* limits unchanged. */
@@ -118,7 +164,11 @@ index 323cdb2..a6f4f8d 100644
 +#define SGPU_GRAPHICS_WIDE_BO_BYTES (16u*1024u*1024u)
  #define SGPU_GRAPHICS_RO 1u
  #define SGPU_GRAPHICS_RW 2u
- #define SGPU_GRAPHICS_WAIT_READS 2001u
+-#define SGPU_GRAPHICS_WAIT_READS 2001u
++#define SGPU_GRAPHICS_WAIT_READS 30001u
+ 
+ struct sgpu_graphics_memory {
+     uint8_t *va;
 @@ -107,6 +107,9 @@ struct sgpu_graphics {
      uint32_t va_base,va_pages,physical_pages,bo_bytes;
      uint32_t next_handle, submitted, completed, active, error, retained_pages;
@@ -210,7 +260,7 @@ index 83008d4..6783c1c 100644
  #define SGPU_PM4_STATE_SPANS 128u /* bounded shader/state graph; no heap allocation */
  #define SGPU_PM4_RULES 512u /* bounded closed A505 raster inventory, not arbitrary register access */
 diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
-index 6d11f93..5a57ea6 100644
+index 6d11f93..1390406 100644
 --- a/bsd/dev/santoni_gpu_raster.c
 +++ b/bsd/dev/santoni_gpu_raster.c
 @@ -230,9 +230,8 @@ static bool SGPU_RASTER_FN sgpu_raster_stage_ready(struct sgpu_raster_context *c
@@ -231,7 +281,7 @@ index 6d11f93..5a57ea6 100644
      bool varying=((VALUE(c,VPC_CNTL_0)>>11u)&1u)!=0;
 -    if(vpc_stride!=pc_stride || num_nonpos>128u || num_nonpos>vpc_stride ||
 -        F_CTRL_VARYING(VALUE(c,SP_FS_CTRL_REG0))!=varying)
-+    if((pc_stride!=vpc_stride && pc_stride!=num_nonpos) || num_nonpos>128u || num_nonpos>vpc_stride ||
++    if(pc_stride>vpc_stride || num_nonpos>128u || num_nonpos>vpc_stride ||
 +        (F_CTRL_VARYING(VALUE(c,SP_FS_CTRL_REG0)) && !varying))
          return sgpu_raster_fail(c,RASTER_CONFIG,0xe280,VALUE(c,VPC_CNTL_0),VALUE(c,VPC_PACK));
      uint64_t vpc_written[2]={0};
