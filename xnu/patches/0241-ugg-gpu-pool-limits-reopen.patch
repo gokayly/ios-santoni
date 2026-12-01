@@ -11,9 +11,18 @@ Fix all four Adreno 505 GPU failures observed in v23 boot logs:
    (fixes backboardd respawn getting EAGL loader installed=0).
 
 diff --git a/bsd/dev/santoni_gpu_core.c b/bsd/dev/santoni_gpu_core.c
-index ca750a5..d944c68 100644
+index ca750a5..c816ed5 100644
 --- a/bsd/dev/santoni_gpu_core.c
 +++ b/bsd/dev/santoni_gpu_core.c
+@@ -25,7 +25,7 @@
+ 
+ #define COUNT(a) ((uint32_t)(sizeof(a) / sizeof((a)[0])))
+ #define BIT(n) (1u << (n))
+-#define POLL_US 200000u
++#define POLL_US 3000000u
+ #define PTE_FLAGS (3ull | (1ull << 2) | (2ull << 8) | (1ull << 10) | \
+     (1ull << 11) | (3ull << 53))
+ #define PTE_RO (PTE_FLAGS | (3ull << 6))
 @@ -3124,6 +3124,12 @@ static bool __attribute__((noinline)) sgpu_graphics_hw_begin_owned(uint32_t mode
          p->ops->clean(p->ops->ctx,m->tables+6*SGPU_PAGE,64);
      }
@@ -42,17 +51,6 @@ index ca750a5..d944c68 100644
  uint32_t __attribute__((noinline)) sgpu_graphics_hw_fence(void)
  {return sgpu_graphics_hw_ready()?*(volatile uint32_t *)(void *)sgpu_graphics_hw_fence_va():~0u;}
  bool __attribute__((noinline)) sgpu_graphics_hw_faulted(void)
-@@ -3230,8 +3244,8 @@ bool __attribute__((noinline)) sgpu_graphics_hw_publish(const struct sgpu_graphi
-     if (!sgpu_graphics_hw_tables() || !sgpu_graphics_hw_state(previous,0,0x1127,0) ||
-         !sgpu_graphics_hw_tables()) {sgpu_graphics_hw_fail(SG_BAD_MEMORY);goto done;}
-     if (!checked_write32(p,SG_GPU,SG_RB_WPTR,~0u,pos+n) ||
--        !poll(p,SG_GPU,SG_RB_RPTR,~0u,pos+n,POLL_US) ||
--        !poll(p,SG_GPU,SG_STATUS,SG_BUSY_MASK,0,POLL_US)) {sgpu_graphics_hw_fail(SG_COMMAND_TIMEOUT);goto done;}
-+        !poll(p,SG_GPU,SG_RB_RPTR,~0u,pos+n,3000000u) ||
-+        !poll(p,SG_GPU,SG_STATUS,SG_BUSY_MASK,0,3000000u)) {sgpu_graphics_hw_fail(SG_COMMAND_TIMEOUT);goto done;}
-     ok=true;
- done:
-     p->report=saved;return ok;
 diff --git a/bsd/dev/santoni_gpu_descriptors.c b/bsd/dev/santoni_gpu_descriptors.c
 index a6cf0b8..20b1791 100644
 --- a/bsd/dev/santoni_gpu_descriptors.c
