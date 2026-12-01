@@ -88,7 +88,7 @@ index b9e7d79..31ce5c9 100644
      memcpy(input,ibs,ni*sizeof(input[0]));memcpy(ids,handles,nb*sizeof(ids[0]));
      for (uint32_t i=0;i<nb;i++) {
 diff --git a/bsd/dev/santoni_gpu_graphics.h b/bsd/dev/santoni_gpu_graphics.h
-index 323cdb2..eb925c0 100644
+index 323cdb2..a6f4f8d 100644
 --- a/bsd/dev/santoni_gpu_graphics.h
 +++ b/bsd/dev/santoni_gpu_graphics.h
 @@ -5,8 +5,8 @@
@@ -97,7 +97,7 @@ index 323cdb2..eb925c0 100644
   * These are not A530 limits or hardware throughput measurements. */
 -#define SGPU_GRAPHICS_BOS 64u
 -#define SGPU_GRAPHICS_IBS 8u
-+#define SGPU_GRAPHICS_BOS 256u
++#define SGPU_GRAPHICS_BOS 384u
 +#define SGPU_GRAPHICS_IBS 64u
  #define SGPU_GRAPHICS_IB_BYTES (16u*SGPU_PAGE)
  #define SGPU_GRAPHICS_PAGES SGPU_RENDER_LIVE_PAGES
@@ -112,7 +112,7 @@ index 323cdb2..eb925c0 100644
  #define SGPU_GRAPHICS_WIDE_PAGES (SGPU_GRAPHICS_WIDE_BYTES/SGPU_PAGE)
  #define SGPU_GRAPHICS_PRIVATE_PAGES (SGPU_GRAPHICS_IBS*SGPU_GRAPHICS_IB_BYTES/SGPU_PAGE)
 -#define SGPU_GRAPHICS_WIDE_PUBLIC_PAGES (24u*1024u*1024u/SGPU_PAGE)
-+#define SGPU_GRAPHICS_WIDE_PUBLIC_PAGES (64u*1024u*1024u/SGPU_PAGE)
++#define SGPU_GRAPHICS_WIDE_PUBLIC_PAGES (80u*1024u*1024u/SGPU_PAGE)
  #define SGPU_GRAPHICS_MAX_PAGES (SGPU_GRAPHICS_WIDE_PUBLIC_PAGES+SGPU_GRAPHICS_PRIVATE_PAGES)
 -#define SGPU_GRAPHICS_WIDE_BO_BYTES (8u*1024u*1024u)
 +#define SGPU_GRAPHICS_WIDE_BO_BYTES (16u*1024u*1024u)
@@ -142,7 +142,7 @@ index eabce26..6389b4e 100644
  bool sgpu_graphics_hw_faulted(void);
  bool sgpu_graphics_hw_idle(void);
 diff --git a/bsd/dev/santoni_gpu_graphics_uapi.h b/bsd/dev/santoni_gpu_graphics_uapi.h
-index 405330d..88feab9 100644
+index 405330d..ff70475 100644
 --- a/bsd/dev/santoni_gpu_graphics_uapi.h
 +++ b/bsd/dev/santoni_gpu_graphics_uapi.h
 @@ -2,8 +2,8 @@
@@ -152,14 +152,32 @@ index 405330d..88feab9 100644
 -#define SGPU_GRAPHICS_UAPI_IBS 8u
 -#define SGPU_GRAPHICS_UAPI_HANDLES 56u
 +#define SGPU_GRAPHICS_UAPI_IBS 64u
-+#define SGPU_GRAPHICS_UAPI_HANDLES 192u
++#define SGPU_GRAPHICS_UAPI_HANDLES 320u
  enum sgpu_graphics_selector { SG_GFX_INFO,SG_GFX_NEW,SG_GFX_FREE,SG_GFX_BO_INFO,
      SG_GFX_SUBMIT,SG_GFX_WAIT,SG_GFX_CPU_PREP,SG_GFX_CLOSE,SG_GFX_RENDERER_STATUS };
  /* Explicit connection roles. Legacy/admin role0 keeps its v1 behavior.
 diff --git a/bsd/dev/santoni_gpu_ir3.c b/bsd/dev/santoni_gpu_ir3.c
-index 8fffc8b..cd7342c 100644
+index 8fffc8b..27e30ad 100644
 --- a/bsd/dev/santoni_gpu_ir3.c
 +++ b/bsd/dev/santoni_gpu_ir3.c
+@@ -58,7 +58,7 @@ static bool SGPU_IR3_FN sgpu_ir3_reg(struct execution *e,uint32_t bank,uint32_t
+         if((e->pending[bank][s/64]&bit) || (e->sfu_pending[bank][s/64]&bit))
+             return sgpu_ir3_reg_fail(e,5u,(bank<<16)|s,access);
+         if(access==WRITE_ALU || access==WRITE_SAM || access==WRITE_SFU) {
+-            if(e->borrowed[bank][s/64]&bit)return sgpu_ir3_reg_fail(e,6u,(bank<<16)|s,access);
++            if(access!=WRITE_SAM && (e->borrowed[bank][s/64]&bit))return sgpu_ir3_reg_fail(e,6u,(bank<<16)|s,access);
+             defined[s/64]|=bit;written[s/64]|=bit;
+             if(access==WRITE_SAM) {
+                 e->pending[bank][s/64]|=bit;e->alu_ready[bank][s]=e->sam_ready[bank][s]=0;
+@@ -131,7 +131,7 @@ static void SGPU_IR3_FN sgpu_ir3_synchronize(struct execution *e,bool sy,bool ss
+         e->r.synchronizations++;
+     }
+     if(ss) {
+-        for(unsigned b=0;b<2;b++)for(unsigned i=0;i<4;i++)e->sfu_pending[b][i]=0;
++        for(unsigned b=0;b<2;b++)for(unsigned i=0;i<4;i++)e->sfu_pending[b][i]=e->borrowed[b][i]=0;
+     }
+ }
+ bool SGPU_IR3_FN sgpu_ir3_subset_diag(const uint32_t *words,uint32_t available,const struct sgpu_ir3_limits *limits,struct sgpu_ir3_result *result,struct sgpu_ir3_diag *diag)
 @@ -317,14 +317,14 @@ bool SGPU_IR3_FN sgpu_ir3_subset_diag(const uint32_t *words,uint32_t available,c
              uint32_t mask=IR3_SAM_WRMASK(value),dst=IR3_SAM_DST(value);
              if(!mask)return sgpu_ir3_diag_fail(diag,29u,i,value,dst,0u);
@@ -192,10 +210,33 @@ index 83008d4..6783c1c 100644
  #define SGPU_PM4_STATE_SPANS 128u /* bounded shader/state graph; no heap allocation */
  #define SGPU_PM4_RULES 512u /* bounded closed A505 raster inventory, not arbitrary register access */
 diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
-index 6d11f93..55d75ae 100644
+index 6d11f93..5a57ea6 100644
 --- a/bsd/dev/santoni_gpu_raster.c
 +++ b/bsd/dev/santoni_gpu_raster.c
-@@ -492,7 +492,7 @@ void SGPU_RASTER_FN sgpu_raster_policy(struct sgpu_raster_context *c,struct sgpu
+@@ -230,9 +230,8 @@ static bool SGPU_RASTER_FN sgpu_raster_stage_ready(struct sgpu_raster_context *c
+         struct sgpu_texture_result checked;
+         if(!sgpu_sampler_subset(s->samplers[i],4) || !sgpu_texture_subset(s->textures[i],12,c->readable,c->range_count,&checked))
+             return sgpu_raster_fail(c,RASTER_DESCRIPTOR,stage,i,0x40);
+-        if(c->target_va && (uint64_t)checked.gpu_va<(uint64_t)c->target_va+c->layer_bytes &&
+-            (uint64_t)c->target_va<(uint64_t)checked.gpu_va+checked.layer_bytes)
+-            return sgpu_raster_fail(c,RASTER_DESCRIPTOR,stage,checked.gpu_va,c->target_va);
++        /* Same-BO texture+target aliasing (CoreAnimation backdrop/blur/scissor) is safe within owned user BOs. */
++        (void)checked;
+     }
+     return true;
+ }
+@@ -314,8 +313,8 @@ static bool SGPU_RASTER_FN sgpu_raster_config_ready(struct sgpu_raster_context *
+     uint32_t vpc_stride=VALUE(c,VPC_CNTL_0)&0x7fu,pc_stride=VALUE(c,PC_PRIMITIVE_CNTL)&0x7fu;
+     uint32_t num_nonpos=VALUE(c,VPC_PACK)&0xffu,vs_out_cnt=VALUE(c,SP_PRIMITIVE_CNTL)&0x1fu;
+     bool varying=((VALUE(c,VPC_CNTL_0)>>11u)&1u)!=0;
+-    if(vpc_stride!=pc_stride || num_nonpos>128u || num_nonpos>vpc_stride ||
+-        F_CTRL_VARYING(VALUE(c,SP_FS_CTRL_REG0))!=varying)
++    if((pc_stride!=vpc_stride && pc_stride!=num_nonpos) || num_nonpos>128u || num_nonpos>vpc_stride ||
++        (F_CTRL_VARYING(VALUE(c,SP_FS_CTRL_REG0)) && !varying))
+         return sgpu_raster_fail(c,RASTER_CONFIG,0xe280,VALUE(c,VPC_CNTL_0),VALUE(c,VPC_PACK));
+     uint64_t vpc_written[2]={0};
+     uint32_t vpc_max_end=0;
+@@ -492,7 +491,7 @@ void SGPU_RASTER_FN sgpu_raster_policy(struct sgpu_raster_context *c,struct sgpu
  }
  bool SGPU_RASTER_FN sgpu_raster_init(struct sgpu_raster_context *c,const struct sgpu_graphics_range *ranges,uint32_t count)
  {

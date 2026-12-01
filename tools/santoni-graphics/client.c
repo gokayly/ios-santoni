@@ -1,7 +1,7 @@
 #include "client.h"
 #include <limits.h>
 #include <string.h>
-_Static_assert(sizeof(struct sgpu_graphics_wire_submit)==1552,"graphics submit wire ABI must remain pointer-free v1");
+_Static_assert(sizeof(struct sgpu_graphics_wire_submit)==2064,"graphics submit wire ABI must remain pointer-free v1");
 static bool live(const struct sgfx_client *c)
 {return c && c->initialized && !c->failed && !c->closed;}
 static bool failed(struct sgfx_client *c) {c->failed=true;return false;}

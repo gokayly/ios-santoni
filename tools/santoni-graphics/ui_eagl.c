@@ -62,6 +62,11 @@ static bool lock_surface(void *opaque,bool write,struct sgfx_ui_surface *out,uin
         return true;
     }
     size_t stride=IOSurfaceGetBytesPerRow(surface),bpe=IOSurfaceGetBytesPerElement(surface);
+    if(fmt==SGFX_UI_WRAPPED) {
+        if(bpe==1u)fmt=SGFX_UI_A008;
+        else if(bpe==2u)fmt=SGFX_UI_LA08;
+        else if(bpe==8u)fmt=SGFX_UI_RGHA;
+    }
     size_t want_bpe=(fmt==SGFX_UI_A008)?1u:(fmt==SGFX_UI_LA08)?2u:(fmt==SGFX_UI_RGHA)?8u:4u;
     if(stride>UINT32_MAX || planes>1 || bpe!=want_bpe)return true;
     *out=(struct sgfx_ui_surface){
