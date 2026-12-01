@@ -283,20 +283,18 @@ static bool before_draw(void *context)
         GLint matched_scale=-1;
         for(unsigned k=0;k<rect_count;k++)if(rect_units[k]==(GLint)u && scales[k]>=0) {matched_scale=scales[k];break;}
         if(m->texture_2d[u] || m->texture_rect[u] || matched_scale>=0) {
-            glActiveTexture(GL_TEXTURE0+u);glBindTexture(GL_TEXTURE_2D,matched_scale>=0?m->texture_rect[u]:m->texture_2d[u]);
+            uint32_t bound_tex=(matched_scale>=0 && m->texture_rect[u])?m->texture_rect[u]:m->texture_2d[u];
+            glActiveTexture(GL_TEXTURE0+u);glBindTexture(GL_TEXTURE_2D,bound_tex);
             for(unsigned k=0;k<rect_count;k++) {
                 if(rect_units[k]!=(GLint)u || scales[k]<0)continue;
                 GLint width=0,height=0;
-                glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_WIDTH,&width);
-                glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_HEIGHT,&height);
+                if(bound_tex) {
+                    glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_WIDTH,&width);
+                    glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_HEIGHT,&height);
+                }
                 if(width<=0 || height<=0) {
-                    static unsigned dim_fail;
-                    if(++dim_fail<=6) {
-                        fprintf(stderr,"UGG EAGL: before_draw dim_fail prog=%d k=%u u=%u tex=%u w=%d h=%d\n",
-                            (int)program,k,u,m->texture_rect[u],(int)width,(int)height);
-                        (void)fflush(stderr);
-                    }
-                    glActiveTexture((GLenum)active);sgfx_ui_unsupported(context,65);return false;
+                    glUniform2f(scales[k],1.0f,1.0f);
+                    continue;
                 }
                 glUniform2f(scales[k],1.0f/(GLfloat)width,1.0f/(GLfloat)height);
             }

@@ -30,7 +30,7 @@ index ca750a5..fcb8214 100644
  {return sgpu_graphics_hw_ready()?*(volatile uint32_t *)(void *)sgpu_graphics_hw_fence_va():~0u;}
  bool __attribute__((noinline)) sgpu_graphics_hw_faulted(void)
 diff --git a/bsd/dev/santoni_gpu_descriptors.c b/bsd/dev/santoni_gpu_descriptors.c
-index a6cf0b8..f91dac6 100644
+index a6cf0b8..d3cc74f 100644
 --- a/bsd/dev/santoni_gpu_descriptors.c
 +++ b/bsd/dev/santoni_gpu_descriptors.c
 @@ -3,6 +3,7 @@
@@ -41,6 +41,15 @@ index a6cf0b8..f91dac6 100644
  static bool SGPU_DESCRIPTOR_FN sgpu_tex_fmt_info(uint32_t fmt,uint32_t *bw,uint32_t *bh,uint32_t *bb)
  {
      *bw=1u;*bh=1u;
+@@ -35,7 +36,7 @@ bool SGPU_DESCRIPTOR_FN sgpu_sampler_subset(const uint32_t *words,uint32_t count
+     if(!words || ((uintptr_t)words&3) || count!=4 || words[3])return false;
+     /* Pure filter/wrap/LOD parameters; disallow border color offsets unless zeroed. */
+     if((words[0]&~UINT32_C(0xfff9ffff)) || (words[1]&~UINT32_C(0xffffff7e)) ||
+-        words[2] || D_SAMP_XY_MAG(words)>2 || D_SAMP_XY_MIN(words)>2 ||
++        (words[2]&127u) || D_SAMP_BCOLOR_OFFSET(words)>31 || D_SAMP_XY_MAG(words)>2 || D_SAMP_XY_MIN(words)>2 ||
+         D_SAMP_WRAP_S(words)>4 || D_SAMP_WRAP_S(words)==3 ||
+         D_SAMP_WRAP_T(words)>4 || D_SAMP_WRAP_T(words)==3 ||
+         D_SAMP_WRAP_R(words)>4 || D_SAMP_WRAP_R(words)==3 ||
 @@ -46,7 +47,7 @@ bool SGPU_DESCRIPTOR_FN sgpu_sampler_subset(const uint32_t *words,uint32_t count
  bool SGPU_DESCRIPTOR_FN sgpu_texture_subset(const uint32_t *words,uint32_t count,const struct sgpu_descriptor_range *ranges,uint32_t nr,
      struct sgpu_texture_result *result)
@@ -79,7 +88,7 @@ index b9e7d79..31ce5c9 100644
      memcpy(input,ibs,ni*sizeof(input[0]));memcpy(ids,handles,nb*sizeof(ids[0]));
      for (uint32_t i=0;i<nb;i++) {
 diff --git a/bsd/dev/santoni_gpu_graphics.h b/bsd/dev/santoni_gpu_graphics.h
-index 323cdb2..2099e77 100644
+index 323cdb2..eb925c0 100644
 --- a/bsd/dev/santoni_gpu_graphics.h
 +++ b/bsd/dev/santoni_gpu_graphics.h
 @@ -5,8 +5,8 @@
@@ -89,7 +98,7 @@ index 323cdb2..2099e77 100644
 -#define SGPU_GRAPHICS_BOS 64u
 -#define SGPU_GRAPHICS_IBS 8u
 +#define SGPU_GRAPHICS_BOS 256u
-+#define SGPU_GRAPHICS_IBS 32u
++#define SGPU_GRAPHICS_IBS 64u
  #define SGPU_GRAPHICS_IB_BYTES (16u*SGPU_PAGE)
  #define SGPU_GRAPHICS_PAGES SGPU_RENDER_LIVE_PAGES
  #define SGPU_GRAPHICS_VM_LEGACY 0u
@@ -133,7 +142,7 @@ index eabce26..6389b4e 100644
  bool sgpu_graphics_hw_faulted(void);
  bool sgpu_graphics_hw_idle(void);
 diff --git a/bsd/dev/santoni_gpu_graphics_uapi.h b/bsd/dev/santoni_gpu_graphics_uapi.h
-index 405330d..abe245b 100644
+index 405330d..88feab9 100644
 --- a/bsd/dev/santoni_gpu_graphics_uapi.h
 +++ b/bsd/dev/santoni_gpu_graphics_uapi.h
 @@ -2,8 +2,8 @@
@@ -142,11 +151,33 @@ index 405330d..abe245b 100644
  #define SGPU_GRAPHICS_UAPI_VERSION 1u
 -#define SGPU_GRAPHICS_UAPI_IBS 8u
 -#define SGPU_GRAPHICS_UAPI_HANDLES 56u
-+#define SGPU_GRAPHICS_UAPI_IBS 32u
-+#define SGPU_GRAPHICS_UAPI_HANDLES 224u
++#define SGPU_GRAPHICS_UAPI_IBS 64u
++#define SGPU_GRAPHICS_UAPI_HANDLES 192u
  enum sgpu_graphics_selector { SG_GFX_INFO,SG_GFX_NEW,SG_GFX_FREE,SG_GFX_BO_INFO,
      SG_GFX_SUBMIT,SG_GFX_WAIT,SG_GFX_CPU_PREP,SG_GFX_CLOSE,SG_GFX_RENDERER_STATUS };
  /* Explicit connection roles. Legacy/admin role0 keeps its v1 behavior.
+diff --git a/bsd/dev/santoni_gpu_ir3.c b/bsd/dev/santoni_gpu_ir3.c
+index 8fffc8b..cd7342c 100644
+--- a/bsd/dev/santoni_gpu_ir3.c
++++ b/bsd/dev/santoni_gpu_ir3.c
+@@ -317,14 +317,14 @@ bool SGPU_IR3_FN sgpu_ir3_subset_diag(const uint32_t *words,uint32_t available,c
+             uint32_t mask=IR3_SAM_WRMASK(value),dst=IR3_SAM_DST(value);
+             if(!mask)return sgpu_ir3_diag_fail(diag,29u,i,value,dst,0u);
+             uint32_t coord=IR3_SAM_SRC1(value);
++            for(unsigned lane=0;lane<4;lane++)
++                if((mask>>lane)&1u)if(!sgpu_ir3_reg(&e,db,dst+lane,1u,WRITE_SAM,false))
++                    return sgpu_ir3_diag_fail(diag,30u,i,value,(e.reg_err<<24)|e.reg_d0,e.reg_d1);
+             for(unsigned lane=0;lane<ncoord;lane++)e.borrowed[sb][(coord+lane)/64]|=UINT64_C(1)<<((coord+lane)%64);
+             if(rule->kind==IR3_CAT5_TEX2 || IR3_SAM_O(value)) {
+                 uint32_t s2=IR3_SAM_SRC2(value);
+                 e.borrowed[sb][s2/64]|=UINT64_C(1)<<(s2%64);
+             }
+-            for(unsigned lane=0;lane<4;lane++)
+-                if((mask>>lane)&1u)if(!sgpu_ir3_reg(&e,db,dst+lane,1u,WRITE_SAM,false))
+-                    return sgpu_ir3_diag_fail(diag,30u,i,value,(e.reg_err<<24)|e.reg_d0,e.reg_d1);
+             if(need_samp)r->sampler_mask|=1u<<IR3_SAM_SAMP(value);
+             if(need_tex)r->texture_mask|=1u<<IR3_SAM_TEX(value);
+             r->samples++;r->steps++;break;
 diff --git a/bsd/dev/santoni_gpu_pm4.h b/bsd/dev/santoni_gpu_pm4.h
 index 83008d4..6783c1c 100644
 --- a/bsd/dev/santoni_gpu_pm4.h
