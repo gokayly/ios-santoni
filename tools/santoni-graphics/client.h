@@ -21,6 +21,7 @@ struct sgfx_client {
     struct sgfx_bo bo[SGPU_GRAPHICS_UAPI_HANDLES];
     uint32_t submitted,completed;
     bool initialized,failed,closed;
+    struct sgfx_bo *mirror_pool[SGPU_GRAPHICS_UAPI_IBS];
 };
 bool sgfx_init(struct sgfx_client *,const struct sgfx_transport *);
 struct sgfx_bo *sgfx_new(struct sgfx_client *,uint32_t,uint32_t);

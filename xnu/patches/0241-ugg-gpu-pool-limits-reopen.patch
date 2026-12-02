@@ -7,7 +7,7 @@ v30 GPU stability, compatibility, and performance:
 4. Keep stable 266.7 MHz GFX3D clock (GPLL0/3), O(1) wired PA, low-latency poll, fast_idle.
 
 diff --git a/bsd/dev/santoni_gpu_core.c b/bsd/dev/santoni_gpu_core.c
-index ca750a5..db04d74 100644
+index ca750a5..e47ad8a 100644
 --- a/bsd/dev/santoni_gpu_core.c
 +++ b/bsd/dev/santoni_gpu_core.c
 @@ -25,7 +25,7 @@
@@ -33,6 +33,15 @@ index ca750a5..db04d74 100644
      }
      uint32_t got = read32(p, b, off);
      uint64_t elapsed = p->ops->now_us(p->ops->ctx) - start;
+@@ -2934,7 +2935,7 @@ bool __attribute__((noinline)) sgpu_ui_frame(const uint8_t **out,uint32_t *strid
+ /* Used only by the separately opted-in rendering client, after live bootstrap.
+  * The original UI-copy producer must remain absent while this VM is owned. */
+ static struct {
+-    bool initialized,failed,exposed;
++    bool initialized,failed,exposed,tlb_dirty;
+     bool wide;
+     struct gvm vm;
+     uint64_t vm_root[512];
 @@ -3124,6 +3125,12 @@ static bool __attribute__((noinline)) sgpu_graphics_hw_begin_owned(uint32_t mode
          p->ops->clean(p->ops->ctx,m->tables+6*SGPU_PAGE,64);
      }
@@ -46,7 +55,7 @@ index ca750a5..db04d74 100644
      sgpu_graphics_hw.initialized=ok=true;
  done:
      p->report=saved_report;return ok;
-@@ -3153,18 +3160,26 @@ static bool __attribute__((noinline)) sgpu_graphics_hw_change(uint32_t va,const
+@@ -3153,19 +3160,19 @@ static bool __attribute__((noinline)) sgpu_graphics_hw_change(uint32_t va,const
      for(unsigned i=0;i<pages;i++) {
          if(pa) {
              if(expected[first+i] || (pa[i]&(SGPU_PAGE-1)) || pa[i]<SGPU_DMA_MIN ||
@@ -65,22 +74,16 @@ index ca750a5..db04d74 100644
      for(unsigned i=0;i<pages;i++)l3[first+i]=expected[first+i]=pa?pa[i]|attrs:0;
 -    p->ops->clean(p->ops->ctx,l3,limit*8);
 -    ok=sgpu_graphics_hw_resume();
+-done:
 +    uintptr_t cstart=((uintptr_t)&l3[first])&~(uintptr_t)63u;
 +    uintptr_t cend=(((uintptr_t)&l3[first+pages])+63u)&~(uintptr_t)63u;
 +    p->ops->clean(p->ops->ctx,(const void *)cstart,(uint32_t)(cend-cstart));
-+    if (!pa) {
-+        if (!checked_write32(p,SG_SMMU,SG_CB_TLBIASID,0,1) ||
-+            !checked_write32(p,SG_SMMU,SG_CB_TLBSYNC,0,0) ||
-+            !poll(p,SG_SMMU,SG_CB_TLBSTATUS,1,0,10000)) {
-+            sgpu_graphics_hw_fail(SG_TLB_TIMEOUT);
-+            goto done;
-+        }
-+    }
++    if (!pa) sgpu_graphics_hw.tlb_dirty=true;
 +    ok=true;
- done:
      p->report=saved;return ok;
  }
-@@ -3180,6 +3195,23 @@ void __attribute__((noinline)) sgpu_graphics_hw_invalidate(const void *address,u
+ bool __attribute__((noinline)) sgpu_graphics_hw_map(uint32_t va,const uint64_t *pa,uint32_t pages,uint64_t attrs,uint32_t guard)
+@@ -3180,6 +3187,23 @@ void __attribute__((noinline)) sgpu_graphics_hw_invalidate(const void *address,u
  {if(sgpu_graphics_hw_ready() && address && bytes)session_core.ops.invalidate(session_core.ops.ctx,address,bytes);}
  void __attribute__((noinline)) sgpu_graphics_hw_invalidate_fence(void)
  {if(sgpu_graphics_hw_ready())session_core.ops.invalidate(session_core.ops.ctx,sgpu_graphics_hw_fence_va(),64);}
@@ -104,7 +107,7 @@ index ca750a5..db04d74 100644
  uint32_t __attribute__((noinline)) sgpu_graphics_hw_fence(void)
  {return sgpu_graphics_hw_ready()?*(volatile uint32_t *)(void *)sgpu_graphics_hw_fence_va():~0u;}
  bool __attribute__((noinline)) sgpu_graphics_hw_faulted(void)
-@@ -3194,7 +3226,7 @@ bool __attribute__((noinline)) sgpu_graphics_hw_idle(void)
+@@ -3194,7 +3218,7 @@ bool __attribute__((noinline)) sgpu_graphics_hw_idle(void)
  {
      if(!sgpu_graphics_hw_ready())return false;
      struct probe *p=&session_core.p;struct sgpu_report *saved=p->report;p->report=&sgpu_graphics_hw.report;
@@ -113,7 +116,7 @@ index ca750a5..db04d74 100644
      if(ok)sgpu_graphics_hw.pending=0;
      else sgpu_graphics_hw_fail(SG_BAD_MEMORY);
      p->report=saved;return ok;
-@@ -3217,18 +3249,14 @@ bool __attribute__((noinline)) sgpu_graphics_hw_publish(const struct sgpu_graphi
+@@ -3217,18 +3241,22 @@ bool __attribute__((noinline)) sgpu_graphics_hw_publish(const struct sgpu_graphi
      out[n++]=sgpu_packet7(0x26,0);
      struct probe *p=&session_core.p;struct sgpu_report *saved=p->report;p->report=&sgpu_graphics_hw.report;
      bool ok=false;
@@ -131,6 +134,14 @@ index ca750a5..db04d74 100644
 -    if (!sgpu_graphics_hw_tables() || !sgpu_graphics_hw_state(previous,0,0x1127,0) ||
 -        !sgpu_graphics_hw_tables()) {sgpu_graphics_hw_fail(SG_BAD_MEMORY);goto done;}
 +    (void)previous;
++    if (sgpu_graphics_hw.tlb_dirty) {
++        if (!checked_write32(p,SG_SMMU,SG_CB_TLBIASID,0,1) ||
++            !checked_write32(p,SG_SMMU,SG_CB_TLBSYNC,0,0) ||
++            !poll(p,SG_SMMU,SG_CB_TLBSTATUS,1,0,10000)) {
++            sgpu_graphics_hw_fail(SG_TLB_TIMEOUT);goto done;
++        }
++        sgpu_graphics_hw.tlb_dirty=false;
++    }
      if (!checked_write32(p,SG_GPU,SG_RB_WPTR,~0u,pos+n) ||
          !poll(p,SG_GPU,SG_RB_RPTR,~0u,pos+n,POLL_US) ||
          !poll(p,SG_GPU,SG_STATUS,SG_BUSY_MASK,0,POLL_US)) {sgpu_graphics_hw_fail(SG_COMMAND_TIMEOUT);goto done;}
@@ -355,7 +366,7 @@ index 405330d..ff70475 100644
      SG_GFX_SUBMIT,SG_GFX_WAIT,SG_GFX_CPU_PREP,SG_GFX_CLOSE,SG_GFX_RENDERER_STATUS };
  /* Explicit connection roles. Legacy/admin role0 keeps its v1 behavior.
 diff --git a/bsd/dev/santoni_gpu_ir3.c b/bsd/dev/santoni_gpu_ir3.c
-index 8fffc8b..5b2b470 100644
+index 8fffc8b..56b1c00 100644
 --- a/bsd/dev/santoni_gpu_ir3.c
 +++ b/bsd/dev/santoni_gpu_ir3.c
 @@ -58,7 +58,7 @@ static bool SGPU_IR3_FN sgpu_ir3_reg(struct execution *e,uint32_t bank,uint32_t
@@ -376,7 +387,7 @@ index 8fffc8b..5b2b470 100644
      }
  }
  bool SGPU_IR3_FN sgpu_ir3_subset_diag(const uint32_t *words,uint32_t available,const struct sgpu_ir3_limits *limits,struct sgpu_ir3_result *result,struct sgpu_ir3_diag *diag)
-@@ -227,6 +227,21 @@ bool SGPU_IR3_FN sgpu_ir3_subset_diag(const uint32_t *words,uint32_t available,c
+@@ -227,6 +227,24 @@ bool SGPU_IR3_FN sgpu_ir3_subset_diag(const uint32_t *words,uint32_t available,c
              }
              break;
          }
@@ -387,8 +398,11 @@ index 8fffc8b..5b2b470 100644
 +            uint32_t d0=IR3_CAT1_DST(value),d1=(uint32_t)((value>>16u)&0xffu);
 +            if(IR3_CAT1_DST_REL(value))
 +                return sgpu_ir3_diag_fail(diag,15u,i,value,0u,0u);
-+            if(!sgpu_ir3_reg(&e,sb,s0,1u,READ_ALU,false) ||
-+                !sgpu_ir3_reg(&e,sb,s1,1u,READ_ALU,false) ||
++            /* swz is a 2-beat instruction: beat 0 reads s0, beat 1 (steps+1) reads s1. */
++            if(!sgpu_ir3_reg(&e,sb,s0,1u,READ_ALU,false))
++                return sgpu_ir3_diag_fail(diag,16u,i,value,(e.reg_err<<24)|e.reg_d0,e.reg_d1);
++            r->steps++;
++            if(!sgpu_ir3_reg(&e,sb,s1,1u,READ_ALU,false) ||
 +                !sgpu_ir3_reg(&e,db,d0,1u,WRITE_ALU,false) ||
 +                !sgpu_ir3_reg(&e,db,d1,1u,WRITE_ALU,false))
 +                return sgpu_ir3_diag_fail(diag,16u,i,value,(e.reg_err<<24)|e.reg_d0,e.reg_d1);
@@ -398,7 +412,7 @@ index 8fffc8b..5b2b470 100644
          case IR3_CAT2_1SRC:
          case IR3_CAT2_2SRC: {
              uint32_t repeat=IR3_CAT2_REPEAT(value),a=IR3_CAT2_SRC1_R(value),b=IR3_CAT2_SRC2_R(value),nops=0;
-@@ -317,14 +332,14 @@ bool SGPU_IR3_FN sgpu_ir3_subset_diag(const uint32_t *words,uint32_t available,c
+@@ -317,14 +335,14 @@ bool SGPU_IR3_FN sgpu_ir3_subset_diag(const uint32_t *words,uint32_t available,c
              uint32_t mask=IR3_SAM_WRMASK(value),dst=IR3_SAM_DST(value);
              if(!mask)return sgpu_ir3_diag_fail(diag,29u,i,value,dst,0u);
              uint32_t coord=IR3_SAM_SRC1(value);

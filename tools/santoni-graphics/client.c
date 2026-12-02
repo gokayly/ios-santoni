@@ -102,5 +102,6 @@ void sgfx_close(struct sgfx_client *c)
      * The kernel's close contract independently waits or quarantines backing. */
     for(unsigned i=0;i<SGPU_GRAPHICS_UAPI_HANDLES;i++)if(c->bo[i].cpu)
         c->transport.unmap(c->transport.context,c->bo[i].handle,c->bo[i].cpu);
+    memset(c->mirror_pool,0,sizeof(c->mirror_pool));
     c->transport.close(c->transport.context);c->closed=true;
 }

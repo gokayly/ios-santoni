@@ -4,7 +4,7 @@ With sweetfb_native=2 on 720x1280 24-bit panels, AppleCLCD presents 750x1334
 (375x667 pt @2x) and scales the shadow buffer cleanly to 720x1280 in blitPanel().
 
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index eeb7d99..6a2b400 100644
+index eeb7d99..8ee2754 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -144,6 +144,7 @@ class AppleCLCD : public IOMobileFramebuffer {
@@ -30,10 +30,10 @@ index eeb7d99..6a2b400 100644
 -		fLogicalW = SWEET_FB_LOGICAL_W;
 -		fLogicalH = SWEET_FB_LOGICAL_H;
 +	if (native == 2 && fBpp == 3 && fWidth == 720 && fHeight == 1280) {
-+		/* Present real iPhone 6/7/8/SE 750x1334 (375x667pt @2x) and scale to 720x1280
-+		 * in blitPanel() so UIKit draws the real status bar instead of rdar:45025538. */
-+		fLogicalW = fBufW = 750;
-+		fLogicalH = fBufH = 1334;
++		/* Present real notched iPhone XR/11 828x1792 (414x896pt @2x) and scale to 720x1280
++		 * in blitPanel() so UIKit draws the real notched status bar instead of rdar:45025538. */
++		fLogicalW = fBufW = 828;
++		fLogicalH = fBufH = 1792;
 +		fOffX = 0;
 +		fOffY = 0;
 +	} else {
@@ -48,7 +48,7 @@ index eeb7d99..6a2b400 100644
 -	/* x rounded down to 4 pixels: the panel window must start 16-byte aligned (MDP fetch) */
 -	fOffX = ((int32_t)(fLogicalW - fWidth) / 2) & ~3;
 -	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
-+	fRowBytes = fBufW * 4;
++	fRowBytes = (fBufW * 4u + 63u) & ~63u;
  	fLock = IOLockAlloc();
  	fClients = OSArray::withCapacity(4);
  	if (fBpp == 4) {
