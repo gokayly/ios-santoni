@@ -455,8 +455,23 @@ index 1516d04..015e9ee 100644
   {UINT64_C(0xe7e4000000000000),UINT64_C(0x4720000000000000),IR3_BARY},     /* bary.f */
   {UINT64_C(0xe7e4000000000000),UINT64_C(0x4724000000000000),IR3_FLAT},     /* flat.b */
   {UINT64_C(0xe7e0000000000000),UINT64_C(0x4000000000000000),IR3_CAT2_2SRC},/* add.f */
+diff --git a/bsd/dev/santoni_gpu_pm4.c b/bsd/dev/santoni_gpu_pm4.c
+index 57d171b..622182c 100644
+--- a/bsd/dev/santoni_gpu_pm4.c
++++ b/bsd/dev/santoni_gpu_pm4.c
+@@ -395,7 +395,9 @@ static bool PM4_FN sgpu_pm4_run(const struct sgpu_pm4_policy *policy,
+     const struct sgpu_graphics_range *r,uint32_t nr,bool prepare)
+ {
+     if (!sgpu_pm4_inputs(policy,s,ns,roots,ni,r,nr)) return false;
+-    struct pm4_walk w={.policy=policy,.snapshots=s,.ranges=r,.ns=ns,.nr=nr,.prepare=prepare};
++    static struct pm4_walk w;
++    memset(&w,0,sizeof(w));
++    w.policy=policy;w.snapshots=s;w.ranges=r;w.ns=ns;w.nr=nr;w.prepare=prepare;
+     for (uint32_t i=0;i<ni;i++)if(!sgpu_pm4_walk(&w,roots[i].gpu_va,roots[i].bytes))return false;
+     return true;
+ }
 diff --git a/bsd/dev/santoni_gpu_pm4.h b/bsd/dev/santoni_gpu_pm4.h
-index 83008d4..98c2f69 100644
+index 83008d4..8006466 100644
 --- a/bsd/dev/santoni_gpu_pm4.h
 +++ b/bsd/dev/santoni_gpu_pm4.h
 @@ -3,9 +3,9 @@
@@ -467,7 +482,7 @@ index 83008d4..98c2f69 100644
 +#define SGPU_PM4_NODES 1024u
  #define SGPU_PM4_WORDS (SGPU_GRAPHICS_IBS*SGPU_GRAPHICS_IB_BYTES/4u)
 -#define SGPU_PM4_STATE_SPANS 128u /* bounded shader/state graph; no heap allocation */
-+#define SGPU_PM4_STATE_SPANS 256u /* bounded shader/state graph; no heap allocation */
++#define SGPU_PM4_STATE_SPANS 512u /* bounded shader/state graph; no heap allocation */
  #define SGPU_PM4_RULES 512u /* bounded closed A505 raster inventory, not arbitrary register access */
  enum sgpu_pm4_kind { SG_PM4_VALUE, SG_PM4_READ64, SG_PM4_WRITE64, SG_PM4_SHADER64 };
  struct sgpu_pm4_rule {
