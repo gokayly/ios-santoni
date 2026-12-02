@@ -9,6 +9,7 @@ struct sgfx_ui_group {
     uint32_t references,first_failure,first_slot,frame;
     struct sgfx_ui_surface_ops surface;
     struct imported_texture texture[SGFX_UI_TEXTURES];
+    uint16_t tex_slot[1024]; /* 1-based slot index for O(1) find() on GL names < 1024 */
 };
 struct sgfx_ui_context {
     struct sgfx_ui_macro macro; /* Exact {rctx,dispatch[1036]} GLI prefix. */
@@ -64,6 +65,7 @@ static bool group_drop(struct sgfx_ui_group *g)
     if(!group_known(g) || !g->references || g->first_failure)return false;
     if(--g->references)return true;
     for(unsigned i=0;i<SGFX_UI_TEXTURES;i++)if(g->texture[i].surface)g->surface.release(g->texture[i].surface);
+    memset(g->tex_slot,0,sizeof(g->tex_slot));
     g->live=false;return true;
 }
 struct sgfx_ui_group *sgfx_ui_group_create(const struct sgfx_ui_surface_ops *surface)
@@ -157,7 +159,17 @@ bool sgfx_ui_context_report(struct sgfx_ui_context *c,struct sgfx_ui_report *rep
 bool sgfx_ui_context_fail(struct sgfx_ui_context *c,unsigned why,uint32_t slot)
 {pthread_mutex_lock(&registry);if(owned(c) && why)failure(c,why,slot);pthread_mutex_unlock(&registry);return false;}
 static struct imported_texture *find(struct sgfx_ui_context *c,uint32_t name)
-{for(unsigned i=0;i<SGFX_UI_TEXTURES;i++)if(c->group->texture[i].name==name)return &c->group->texture[i];return NULL;}
+{
+    if(!name)return NULL;
+    if(name<1024u) {
+        uint16_t slot=c->group->tex_slot[name];
+        if(!slot)return NULL;
+        struct imported_texture *t=&c->group->texture[slot-1u];
+        return t->name==name?t:NULL;
+    }
+    for(unsigned i=0;i<SGFX_UI_TEXTURES;i++)if(c->group->texture[i].name==name)return &c->group->texture[i];
+    return NULL;
+}
 static bool transfer(struct sgfx_ui_context *c,struct imported_texture *t,bool output,bool force)
 {
     /* A peer's unsubmitted work must be synchronized by its own context.
@@ -209,7 +221,9 @@ bool sgfx_ui_context_attach_fmt(struct sgfx_ui_context *c,uint32_t name,void *su
     c->surface.retain(surface);
     if(!transfer(c,&replacement,false,true)) {c->surface.release(surface);goto done;}
     if(t->surface)c->surface.release(t->surface);
-    *t=replacement;ok=true;
+    *t=replacement;
+    if(name<1024u)c->group->tex_slot[name]=(uint16_t)((unsigned)(t-c->group->texture)+1u);
+    ok=true;
 done:
     pthread_mutex_unlock(&registry);return ok;
 }
@@ -218,9 +232,20 @@ bool sgfx_ui_context_attach(struct sgfx_ui_context *c,uint32_t name,void *surfac
 bool sgfx_ui_context_refresh(struct sgfx_ui_context *c,uint32_t name)
 {
     pthread_mutex_lock(&registry);bool ok=false;
-    if(ready(c)) {struct imported_texture *t=find(c,name);
-        if(t)t->last_used=c->group->frame;
-        ok=!t || ((!t->dirty || transfer(c,t,true,false)) && transfer(c,t,false,t->evicted));}
+    if(ready(c)) {
+        struct imported_texture *t=find(c,name);
+        if(!t) {
+            ok=true;
+        } else {
+            t->last_used=c->group->frame;
+            if(!t->dirty && !t->evicted && c->surface.get_seed &&
+                c->surface.get_seed(t->surface)==t->seed) {
+                ok=true;
+            } else {
+                ok=(!t->dirty || transfer(c,t,true,false)) && transfer(c,t,false,t->evicted);
+            }
+        }
+    }
     pthread_mutex_unlock(&registry);return ok;
 }
 bool sgfx_ui_context_dirty(struct sgfx_ui_context *c,uint32_t name)
@@ -271,7 +296,10 @@ bool sgfx_ui_context_forget(struct sgfx_ui_context *c,uint32_t name)
     pthread_mutex_lock(&registry);bool ok=ready(c);
     if(ok) {struct imported_texture *t=find(c,name);if(t) {
         ok=!t->dirty || transfer(c,t,true,false);
-        if(ok) {c->surface.release(t->surface);memset(t,0,sizeof(*t));}
+        if(ok) {
+            if(name<1024u)c->group->tex_slot[name]=0;
+            c->surface.release(t->surface);memset(t,0,sizeof(*t));
+        }
     }}
     pthread_mutex_unlock(&registry);return ok;
 }

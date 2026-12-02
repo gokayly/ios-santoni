@@ -85,13 +85,23 @@ void sgfx_ui_Flush(void *context)
 {
     static unsigned fl_seen;
     if(++fl_seen<=6) {fprintf(stderr,"UGG EAGL: Flush #%u\n",fl_seen);(void)fflush(stderr);}
-    if(sgfx_ui_bind(context))sgfx_ui_context_flush(context);
+    if(sgfx_ui_bind(context)) {
+        struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
+        if(m)m->last_dirty_tex=0;
+        sgfx_ui_context_flush(context);
+    }
 }
 void sgfx_ui_Finish(void *context) {sgfx_ui_Flush(context);}
 void sgfx_ui_FinishObjectAPPLE(void *context,GLenum object,GLint name)
 {(void)object;(void)name;sgfx_ui_Flush(context);}
 GLboolean sgfx_ui_TestObjectAPPLE(void *context,GLenum object,GLuint name)
-{(void)object;(void)name;return sgfx_ui_bind(context) && sgfx_ui_context_flush(context)?GL_TRUE:GL_FALSE;}
+{
+    (void)object;(void)name;
+    if(!sgfx_ui_bind(context))return GL_FALSE;
+    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
+    if(m)m->last_dirty_tex=0;
+    return sgfx_ui_context_flush(context)?GL_TRUE:GL_FALSE;
+}
 void sgfx_ui_BindTexture(void *context,GLenum target,GLuint name)
 {
     sgfx_ui_trace_slot(5,"glBindTexture");
@@ -99,7 +109,15 @@ void sgfx_ui_BindTexture(void *context,GLenum target,GLuint name)
     struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
     if(target==GL_TEXTURE_2D || target==GL_TEXTURE_RECTANGLE) {
         int u=unit(context);if(!m || u<0)return;
-        (target==GL_TEXTURE_RECTANGLE?m->texture_rect:m->texture_2d)[u]=name;target=GL_TEXTURE_2D;
+        uint64_t bit=1ull<<(unsigned)u;
+        if(target==GL_TEXTURE_RECTANGLE) {
+            m->texture_rect[u]=name;
+            if(name)m->rect_units_mask|=bit; else m->rect_units_mask&=~bit;
+        } else {
+            m->texture_2d[u]=name;
+            if(name)m->tex_units_mask|=bit; else m->tex_units_mask&=~bit;
+        }
+        target=GL_TEXTURE_2D;
     }
     glBindTexture(target,name);
 }
@@ -110,9 +128,15 @@ void sgfx_ui_DeleteTextures(void *context,GLsizei count,const GLuint *names)
     struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);if(!m)return;
     for(GLsizei i=0;i<count;i++) {
         if(!sgfx_ui_context_forget(context,names[i]))return;
+        if(m->last_dirty_tex==names[i])m->last_dirty_tex=0;
+        for(unsigned k=0;k<64u;k++)
+            if(m->fbo_map[k].fbo && m->fbo_map[k].is_tex && m->fbo_map[k].color_tex==names[i]) {
+                m->fbo_map[k].color_tex=0;m->fbo_map[k].is_tex=false;
+            }
         for(unsigned u=0;u<SGFX_UI_UNITS;u++) {
-            if(m->texture_2d[u]==names[i])m->texture_2d[u]=0;
-            if(m->texture_rect[u]==names[i])m->texture_rect[u]=0;
+            uint64_t bit=1ull<<u;
+            if(m->texture_2d[u]==names[i]) {m->texture_2d[u]=0;m->tex_units_mask&=~bit;}
+            if(m->texture_rect[u]==names[i]) {m->texture_rect[u]=0;m->rect_units_mask&=~bit;}
         }
     }
     glDeleteTextures(count,names);
@@ -153,14 +177,45 @@ void sgfx_ui_FramebufferTexture2DEXT(void *context,GLenum target,GLenum attachme
     }
     if(textarget==GL_TEXTURE_RECTANGLE)textarget=GL_TEXTURE_2D;
     glFramebufferTexture2D(target,attachment,textarget,texture,level);
+    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
+    if(m && (target==GL_FRAMEBUFFER || target==0x8ca9u) && attachment==GL_COLOR_ATTACHMENT0 && m->fbo_tracked && m->bound_fbo) {
+        m->last_dirty_tex=0;
+        unsigned slot=64u;
+        for(unsigned k=0;k<64u;k++)if(m->fbo_map[k].fbo==m->bound_fbo) {slot=k;break;}
+        if(slot==64u)for(unsigned k=0;k<64u;k++)if(!m->fbo_map[k].fbo) {slot=k;break;}
+        if(slot<64u) {
+            m->fbo_map[slot].fbo=m->bound_fbo;
+            m->fbo_map[slot].color_tex=texture;
+            m->fbo_map[slot].is_tex=(texture!=0);
+        }
+    }
 }
 void sgfx_ui_BindFramebufferEXT(void *context,GLenum target,GLuint name)
 {
     sgfx_ui_trace_slot(672,"glBindFramebufferEXT");
-    if(sgfx_ui_bind(context))glBindFramebuffer(target,name);
+    if(!sgfx_ui_bind(context))return;
+    glBindFramebuffer(target,name);
+    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
+    if(m && (target==GL_FRAMEBUFFER || target==0x8ca9u)) {
+        if(!m->fbo_tracked || m->bound_fbo!=name)m->last_dirty_tex=0;
+        m->bound_fbo=name;
+        m->fbo_tracked=true;
+    }
 }
 void sgfx_ui_DeleteFramebuffersEXT(void *context,GLsizei count,const GLuint *names)
-{if(sgfx_ui_bind(context))glDeleteFramebuffers(count,names);}
+{
+    if(!sgfx_ui_bind(context))return;
+    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
+    if(m && count>0 && names) {
+        for(GLsizei i=0;i<count;i++) {
+            if(m->bound_fbo==names[i]) {m->bound_fbo=0;m->last_dirty_tex=0;}
+            for(unsigned k=0;k<64u;k++)if(m->fbo_map[k].fbo==names[i]) {
+                m->fbo_map[k].fbo=0;m->fbo_map[k].color_tex=0;m->fbo_map[k].is_tex=false;
+            }
+        }
+    }
+    glDeleteFramebuffers(count,names);
+}
 void sgfx_ui_ShaderSourceARB(void *context,GLhandleARB object,GLsizei count,const GLcharARB **text,const GLint *length)
 {
     sgfx_ui_trace_slot(595,"glShaderSourceARB");
@@ -250,6 +305,8 @@ void sgfx_ui_LinkProgramARB(void *context,GLhandleARB object)
     if(n_rect>0) {
         programs[index].scale=programs[index].scales[0];
         programs[index].sampler=programs[index].samplers[0];
+        if(m->group)m->group->any_rect_program=true;
+        else m->any_rect_program=true;
     }
     sgfx_ui_mesa_meta_unlock(m);
 }
@@ -257,6 +314,20 @@ static bool before_draw(void *context)
 {
     if(!sgfx_ui_bind(context))return false;
     struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);if(!m)return false;
+    bool has_rect=m->group?m->group->any_rect_program:m->any_rect_program;
+    if(!has_rect && !m->rect_units_mask) {
+        uint64_t mask=m->tex_units_mask;
+        while(mask) {
+            unsigned u=(unsigned)__builtin_ctzll(mask);
+            mask&=mask-1ull;
+            uint32_t tex=m->texture_2d[u];
+            if(tex) {
+                if(tex==m->last_dirty_tex)m->last_dirty_tex=0;
+                if(!sgfx_ui_context_refresh(context,tex))return false;
+            }
+        }
+        return true;
+    }
     GLint program=0,active=0;
     glGetIntegerv(GL_CURRENT_PROGRAM,&program);glGetIntegerv(GL_ACTIVE_TEXTURE,&active);
     sgfx_ui_mesa_meta_lock(m);struct sgfx_ui_program_record *programs=sgfx_ui_mesa_programs(m);
@@ -313,6 +384,20 @@ static bool before_draw(void *context)
 }
 static void after_draw(void *context)
 {
+    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
+    if(m && m->fbo_tracked) {
+        uint32_t fbo=m->bound_fbo;
+        if(!fbo)return;
+        for(unsigned k=0;k<64u;k++) {
+            if(m->fbo_map[k].fbo==fbo) {
+                if(!m->fbo_map[k].is_tex || !m->fbo_map[k].color_tex)return;
+                uint32_t tex=m->fbo_map[k].color_tex;
+                if(tex==m->last_dirty_tex)return;
+                if(sgfx_ui_context_dirty(context,tex))m->last_dirty_tex=tex;
+                return;
+            }
+        }
+    }
     GLint fbo=0,type=0,name=0;glGetIntegerv(GL_FRAMEBUFFER_BINDING,&fbo);
     if(fbo) {
         glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,&type);

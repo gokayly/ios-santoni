@@ -1,5 +1,5 @@
 diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
-index 1f99f36..addc101 100644
+index 1f99f36..393c3b2 100644
 --- a/src/freedreno/drm/freedreno_bo.c
 +++ b/src/freedreno/drm/freedreno_bo.c
 @@ -12,6 +12,13 @@
@@ -33,7 +33,32 @@ index 1f99f36..addc101 100644
     if (!bo)
        return NULL;
  
-@@ -685,6 +702,10 @@ fd_bo_cpu_prep(struct fd_bo *bo, struct fd_pipe *pipe, uint32_t op)
+@@ -633,6 +650,10 @@ __fd_bo_map(struct fd_bo *bo)
+          bo->map = NULL;
+       }
+    }
++#ifdef SANTONI_GFX_MESA
++   if (bo->map)
++      sgfx_drm_bo_mark_dirty(bo->dev->fd, bo->handle);
++#endif
+ 
+    return bo->map;
+ }
+@@ -680,11 +701,24 @@ fd_bo_prefer_upload(struct fd_bo *bo, unsigned len)
+ }
+ 
+ /* a bit odd to take the pipe as an arg, but it's a, umm, quirk of kgsl.. */
++#ifdef SANTONI_GFX_MESA
++void
++fd_bo_mark_dirty(struct fd_bo *bo)
++{
++   if (bo)
++      sgfx_drm_bo_mark_dirty(bo->dev->fd, bo->handle);
++}
++#endif
++
+ int
+ fd_bo_cpu_prep(struct fd_bo *bo, struct fd_pipe *pipe, uint32_t op)
  {
     enum fd_bo_state state = fd_bo_state(bo);
  
@@ -175,6 +200,20 @@ index 5ce05a2..6ac08cb 100644
  struct fd_device *msm_device_new(int fd, drmVersionPtr version);
  #ifdef HAVE_FREEDRENO_VIRTIO
  struct fd_device *virtio_device_new(int fd, drmVersionPtr version);
+diff --git a/src/freedreno/drm/freedreno_drmif.h b/src/freedreno/drm/freedreno_drmif.h
+index 4cc3391..abc485c 100644
+--- a/src/freedreno/drm/freedreno_drmif.h
++++ b/src/freedreno/drm/freedreno_drmif.h
+@@ -304,6 +304,9 @@ void *fd_bo_map(struct fd_bo *bo);
+ void fd_bo_upload(struct fd_bo *bo, void *src, unsigned off, unsigned len);
+ bool fd_bo_prefer_upload(struct fd_bo *bo, unsigned len);
+ int fd_bo_cpu_prep(struct fd_bo *bo, struct fd_pipe *pipe, uint32_t op);
++#ifdef SANTONI_GFX_MESA
++void fd_bo_mark_dirty(struct fd_bo *bo);
++#endif
+ bool fd_bo_is_cached(struct fd_bo *bo);
+ void fd_bo_set_metadata(struct fd_bo *bo, void *metadata, uint32_t metadata_size);
+ int fd_bo_get_metadata(struct fd_bo *bo, void *metadata, uint32_t metadata_size);
 diff --git a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
 index 4354f3c..8d41f7c 100644
 --- a/src/freedreno/drm/freedreno_priv.h
@@ -292,6 +331,52 @@ index 29e1bc4..29e780d 100644
    subdir('drm')
  endif
  
+diff --git a/src/gallium/drivers/freedreno/freedreno_context.c b/src/gallium/drivers/freedreno/freedreno_context.c
+index a77d083..fba814c 100644
+--- a/src/gallium/drivers/freedreno/freedreno_context.c
++++ b/src/gallium/drivers/freedreno/freedreno_context.c
+@@ -669,7 +669,15 @@ fd_context_init(struct fd_context *ctx, struct pipe_screen *pscreen,
+    pctx->texture_barrier = fd_texture_barrier;
+    pctx->memory_barrier = fd_memory_barrier;
+ 
++#ifdef SANTONI_GFX_MESA
++   pctx->stream_uploader = u_upload_create(pctx, 256 * 1024,
++                                           PIPE_BIND_VERTEX_BUFFER |
++                                           PIPE_BIND_INDEX_BUFFER |
++                                           PIPE_BIND_CONSTANT_BUFFER,
++                                           PIPE_USAGE_STREAM, 0);
++#else
+    pctx->stream_uploader = u_upload_create_default(pctx);
++#endif
+    if (!pctx->stream_uploader)
+       goto fail;
+    pctx->const_uploader = pctx->stream_uploader;
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index 4a1dc73..622e1d8 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -666,6 +666,10 @@ fd_resource_transfer_flush_region(struct pipe_context *pctx,
+       util_range_add(&rsc->b.b, &rsc->valid_buffer_range,
+                      ptrans->box.x + box->x,
+                      ptrans->box.x + box->x + box->width);
++#ifdef SANTONI_GFX_MESA
++   if ((ptrans->usage & PIPE_MAP_WRITE) && rsc->bo)
++      fd_bo_mark_dirty(rsc->bo);
++#endif
+ }
+ 
+ static void
+@@ -721,6 +725,10 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
+       fd_bo_upload(rsc->bo, trans->upload_ptr, ptrans->box.x, ptrans->box.width);
+       free(trans->upload_ptr);
+    }
++#ifdef SANTONI_GFX_MESA
++   if ((ptrans->usage & PIPE_MAP_WRITE) && rsc->bo)
++      fd_bo_mark_dirty(rsc->bo);
++#endif
+ 
+    util_range_add(&rsc->b.b, &rsc->valid_buffer_range, ptrans->box.x,
+                   ptrans->box.x + ptrans->box.width);
 diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
 index e41699a..24e3ddf 100644
 --- a/src/gallium/drivers/freedreno/freedreno_screen.c

@@ -2,7 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #define CMD_DEPTH 8u
-#define CMD_NODES 1024u
+#define CMD_NODES 4096u
 struct command_copy {
     struct sgfx_bo *source,*mirror;
     uint32_t *words;

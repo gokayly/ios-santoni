@@ -16,6 +16,7 @@ struct sgfx_ui_surface_ops {
     void (*release)(void *);
     bool (*lock)(void *,bool,struct sgfx_ui_surface *,uint32_t *);
     bool (*unlock)(void *,bool,uint32_t *);
+    uint32_t (*get_seed)(void *);
 };
 struct sgfx_ui_backend {
     void *context;

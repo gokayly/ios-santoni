@@ -78,7 +78,9 @@ static bool lock_surface(void *opaque,bool write,struct sgfx_ui_surface *out,uin
 }
 static bool unlock_surface(void *surface,bool write,uint32_t *seed)
 {return IOSurfaceUnlock(surface,write?0:kIOSurfaceLockReadOnly,seed)==0;}
-static const struct sgfx_ui_surface_ops surface_ops={retain_surface,release_surface,lock_surface,unlock_surface};
+static uint32_t seed_surface(void *surface)
+{return IOSurfaceGetSeed((IOSurfaceRef)surface);}
+static const struct sgfx_ui_surface_ops surface_ops={retain_surface,release_surface,lock_surface,unlock_surface,seed_surface};
 struct owned_group {id object;unsigned api;bool used,live;
     struct sgfx_ui_mesa_group *mesa;struct sgfx_ui_group *surfaces;};
 struct owned_context {id object;struct owned_group *group;int32_t client_label;bool used,live,client_managed;};
