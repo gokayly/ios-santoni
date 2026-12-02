@@ -77,12 +77,50 @@ static void decode_row_to_rgba(const struct sgfx_ui_surface *s,unsigned row,uint
             sgfx_ui_b3a8_unpack(word,alpha?alpha[x]:0xffu,dest);
         }
     } else if(s->format==SGFX_UI_A008) {
-        for(unsigned x=0;x<s->width;x++,source++,dest+=4) {
-            dest[0]=0;dest[1]=0;dest[2]=0;dest[3]=source[0];
+        if(s->gl_format==0x1903u) { /* GL_RED */
+            for(unsigned x=0;x<s->width;x++,source++,dest+=4) {
+                dest[0]=source[0];dest[1]=0;dest[2]=0;dest[3]=255;
+            }
+        } else if(s->gl_format==0x1909u) { /* GL_LUMINANCE */
+            for(unsigned x=0;x<s->width;x++,source++,dest+=4) {
+                dest[0]=source[0];dest[1]=source[0];dest[2]=source[0];dest[3]=255;
+            }
+        } else { /* GL_ALPHA (default) */
+            for(unsigned x=0;x<s->width;x++,source++,dest+=4) {
+                dest[0]=0;dest[1]=0;dest[2]=0;dest[3]=source[0];
+            }
         }
     } else if(s->format==SGFX_UI_LA08) {
-        for(unsigned x=0;x<s->width;x++,source+=2,dest+=4) {
-            dest[0]=source[0];dest[1]=source[0];dest[2]=source[0];dest[3]=source[1];
+        if(s->gl_type==0x8363u) { /* GL_UNSIGNED_SHORT_5_6_5 */
+            for(unsigned x=0;x<s->width;x++,source+=2,dest+=4) {
+                uint16_t p=0;memcpy(&p,source,2);
+                dest[0]=(uint8_t)(((p>>11)&31u)*255u/31u);
+                dest[1]=(uint8_t)(((p>>5)&63u)*255u/63u);
+                dest[2]=(uint8_t)((p&31u)*255u/31u);
+                dest[3]=255;
+            }
+        } else if(s->gl_type==0x8033u) { /* GL_UNSIGNED_SHORT_4_4_4_4 */
+            for(unsigned x=0;x<s->width;x++,source+=2,dest+=4) {
+                uint16_t p=0;memcpy(&p,source,2);
+                dest[0]=(uint8_t)(((p>>12)&15u)*17u);dest[1]=(uint8_t)(((p>>8)&15u)*17u);
+                dest[2]=(uint8_t)(((p>>4)&15u)*17u);dest[3]=(uint8_t)((p&15u)*17u);
+            }
+        } else if(s->gl_type==0x8034u) { /* GL_UNSIGNED_SHORT_5_5_5_1 */
+            for(unsigned x=0;x<s->width;x++,source+=2,dest+=4) {
+                uint16_t p=0;memcpy(&p,source,2);
+                dest[0]=(uint8_t)(((p>>11)&31u)*255u/31u);
+                dest[1]=(uint8_t)(((p>>6)&31u)*255u/31u);
+                dest[2]=(uint8_t)(((p>>1)&31u)*255u/31u);
+                dest[3]=(p&1u)?255:0;
+            }
+        } else if(s->gl_format==0x8227u) { /* GL_RG */
+            for(unsigned x=0;x<s->width;x++,source+=2,dest+=4) {
+                dest[0]=source[0];dest[1]=source[1];dest[2]=0;dest[3]=255;
+            }
+        } else { /* GL_LUMINANCE_ALPHA (default) */
+            for(unsigned x=0;x<s->width;x++,source+=2,dest+=4) {
+                dest[0]=source[0];dest[1]=source[0];dest[2]=source[0];dest[3]=source[1];
+            }
         }
     } else if(s->format==SGFX_UI_RGHA) {
         for(unsigned x=0;x<s->width;x++,source+=8,dest+=4) {
@@ -90,11 +128,22 @@ static void decode_row_to_rgba(const struct sgfx_ui_surface *s,unsigned row,uint
             dest[0]=sgfx_ui_f16_to_u8(h[0]);dest[1]=sgfx_ui_f16_to_u8(h[1]);
             dest[2]=sgfx_ui_f16_to_u8(h[2]);dest[3]=sgfx_ui_f16_to_u8(h[3]);
         }
-    } else if(s->format==SGFX_UI_WRAPPED && s->alpha_first) {
+    } else if((s->format==SGFX_UI_WRAPPED && s->alpha_first) ||
+        (s->gl_format==0x1908u && s->gl_type==0x8035u)) { /* ABGR */
         for(unsigned x=0;x<s->width;x++,source+=4,dest+=4) {
             dest[0]=source[3];dest[1]=source[2];dest[2]=source[1];dest[3]=source[0];
         }
-    } else {
+    } else if(s->gl_format==0x80e1u && s->gl_type==0x8035u) { /* ARGB */
+        for(unsigned x=0;x<s->width;x++,source+=4,dest+=4) {
+            dest[0]=source[1];dest[1]=source[2];dest[2]=source[3];dest[3]=source[0];
+        }
+    } else if(s->gl_format==0x1908u) { /* GL_RGBA */
+        memcpy(dest,source,(size_t)s->width*4u);
+    } else if(s->gl_format==0x1907u) { /* GL_RGB in 4-bpe surface -> RGBX */
+        for(unsigned x=0;x<s->width;x++,source+=4,dest+=4) {
+            dest[0]=source[0];dest[1]=source[1];dest[2]=source[2];dest[3]=255;
+        }
+    } else { /* BGRA (default for 'BGRA' and wrapped 4-bpe client surfaces) */
         unsigned x=0;
 #if defined(__aarch64__)
         for(;x+16u<=s->width;x+=16u,source+=64,dest+=64) {
@@ -122,19 +171,34 @@ static void encode_row_from_rgba(const struct sgfx_ui_surface *s,unsigned row,co
             if(alpha)alpha[x]=source[3];
         }
     } else if(s->format==SGFX_UI_A008) {
-        for(unsigned x=0;x<s->width;x++,source+=4,dest++)dest[0]=source[3];
+        if(s->gl_format==0x1903u || s->gl_format==0x1909u) {
+            for(unsigned x=0;x<s->width;x++,source+=4,dest++)dest[0]=source[0];
+        } else {
+            for(unsigned x=0;x<s->width;x++,source+=4,dest++)dest[0]=source[3];
+        }
     } else if(s->format==SGFX_UI_LA08) {
-        for(unsigned x=0;x<s->width;x++,source+=4,dest+=2) {dest[0]=source[0];dest[1]=source[3];}
+        if(s->gl_format==0x8227u) {
+            for(unsigned x=0;x<s->width;x++,source+=4,dest+=2) {dest[0]=source[0];dest[1]=source[1];}
+        } else {
+            for(unsigned x=0;x<s->width;x++,source+=4,dest+=2) {dest[0]=source[0];dest[1]=source[3];}
+        }
     } else if(s->format==SGFX_UI_RGHA) {
         for(unsigned x=0;x<s->width;x++,source+=4,dest+=8) {
             uint16_t h[4]={sgfx_ui_u8_to_f16(source[0]),sgfx_ui_u8_to_f16(source[1]),
                 sgfx_ui_u8_to_f16(source[2]),sgfx_ui_u8_to_f16(source[3])};
             memcpy(dest,h,sizeof(h));
         }
-    } else if(s->format==SGFX_UI_WRAPPED && s->alpha_first) {
+    } else if((s->format==SGFX_UI_WRAPPED && s->alpha_first) ||
+        (s->gl_format==0x1908u && s->gl_type==0x8035u)) {
         for(unsigned x=0;x<s->width;x++,source+=4,dest+=4) {
             dest[0]=source[3];dest[1]=source[2];dest[2]=source[1];dest[3]=source[0];
         }
+    } else if(s->gl_format==0x80e1u && s->gl_type==0x8035u) {
+        for(unsigned x=0;x<s->width;x++,source+=4,dest+=4) {
+            dest[0]=source[3];dest[1]=source[0];dest[2]=source[1];dest[3]=source[2];
+        }
+    } else if(s->gl_format==0x1908u) {
+        memcpy(dest,source,(size_t)s->width*4u);
     } else {
         unsigned x=0;
 #if defined(__aarch64__)
@@ -157,6 +221,19 @@ bool sgfx_ui_upload(const struct sgfx_ui_transfer_ops *ops,const struct sgfx_ui_
     if(!transfer_ops(ops,false) || !sgfx_ui_surface_valid(surface,&size))return false;
     struct sgfx_ui_surface s=*surface;uint32_t sequence;
     if(!completed_fence(ops,&sequence))return false;
+    /* Fast zero-copy direct upload for non-flipped BGRA / RGBA surfaces. */
+    if(ops->upload_direct && !s.flip_y && !s.alpha_first && (s.stride&3u)==0u &&
+        (s.format==SGFX_UI_BGRA || s.format==SGFX_UI_WRAPPED)) {
+        uint32_t direct_fmt=0u;
+        if(s.gl_format==0x1908u && (s.gl_type==0u || s.gl_type==0x1401u))direct_fmt=0x1908u;
+        else if((s.gl_format==0u || s.gl_format==0x80e1u) &&
+            (s.gl_type==0u || s.gl_type==0x1401u || s.gl_type==0x8367u))direct_fmt=0x80e1u;
+        if(direct_fmt!=0u) {
+            int rc=ops->upload_direct(ops->context,s.width,s.height,s.stride,direct_fmt,s.base+s.offset);
+            if(rc>0)return true;
+            if(rc<0)return false;
+        }
+    }
     uint8_t *pixels=staging_acquire(size);if(!pixels)return false;
     for(unsigned y=0;y<s.height;y++) {
         unsigned row=s.flip_y?s.height-1u-y:y;
@@ -173,6 +250,18 @@ bool sgfx_ui_commit(const struct sgfx_ui_transfer_ops *ops,const struct sgfx_ui_
     if(!ops->fence_status(ops->context,&before,&prior_completed) || prior_completed>before ||
         !ops->finish(ops->context) ||
         !completed_fence(ops,&finished) || finished<before)return false;
+    /* Fast zero-copy direct BGRA readback straight into IOSurface memory. */
+    if(ops->read_bgra && !s.flip_y && !s.alpha_first && (s.stride&3u)==0u &&
+        (s.format==SGFX_UI_BGRA || (s.format==SGFX_UI_WRAPPED && (s.gl_format==0u || s.gl_format==0x80e1u)))) {
+        int rc=ops->read_bgra(ops->context,s.width,s.height,s.stride,s.base+s.offset);
+        if(rc>0) {
+            if(completed_fence(ops,&after) && after>=finished && after!=0) {
+                *sequence=after;return true;
+            }
+            return false;
+        }
+        if(rc<0)return false;
+    }
     uint8_t *pixels=staging_acquire(size);if(!pixels)return false;
     bool ok=ops->read_rgba(ops->context,s.width,s.height,pixels) &&
         completed_fence(ops,&after) && after>=finished && after!=0;

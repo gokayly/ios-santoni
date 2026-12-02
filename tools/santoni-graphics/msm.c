@@ -72,12 +72,15 @@ int sgfx_msm_command(struct sgfx_client *c,unsigned long index,void *data,size_t
         struct drm_msm_gem_cpu_prep *p=data;
         if(!msm_bo(c,p->handle) || !msm_time(&p->timeout) || !p->op || (p->op&~(MSM_PREP_READ|MSM_PREP_WRITE|MSM_PREP_NOSYNC)))return -EINVAL;
         if((p->op&MSM_PREP_NOSYNC) && c->submitted!=c->completed)return -EBUSY;
+        if(p->op&MSM_PREP_WRITE)sgfx_mark_dirty(c,p->handle);
         return sgfx_cpu_prep(c,p->handle)?0:-EIO;
     }
     case DRM_MSM_GEM_CPU_FINI: {
         if(size!=sizeof(struct drm_msm_gem_cpu_fini))return -EINVAL;
         struct drm_msm_gem_cpu_fini *p=data;
-        return msm_bo(c,p->handle)?0:-EINVAL; /* kernel submit cleans every listed BO */
+        if(!msm_bo(c,p->handle))return -EINVAL;
+        sgfx_mark_dirty(c,p->handle);
+        return 0;
     }
     case DRM_MSM_GEM_MADVISE: {
         if(size!=sizeof(struct drm_msm_gem_madvise))return -EINVAL;

@@ -273,9 +273,16 @@ uint32_t sgfx_submit_commands(struct sgfx_client *c,const struct sgpu_graphics_w
         ids[nh+i]=m->handle;
     }
     for(unsigned i=0;i<w->relocs;i++)*w->reloc[i].low=(w->copy[w->reloc[i].copy].mirror->gpu_va+w->reloc[i].offset)|w->reloc[i].flags;
-    for(unsigned i=0;i<w->copy_count;i++)memcpy(w->copy[i].mirror->cpu,w->copy[i].words,w->copy[i].mirror_bytes);
+    for(unsigned i=0;i<w->copy_count;i++) {
+        memcpy(w->copy[i].mirror->cpu,w->copy[i].words,w->copy[i].mirror_bytes);
+        w->copy[i].mirror->cpu_dirty=true;
+    }
     for(unsigned i=0;i<nr;i++)output[i]=(struct sgpu_graphics_wire_ib){w->copy[root_copy[i]].mirror->handle,input[i].offset,input[i].bytes};
     for(unsigned i=nr;i<count;i++)output[i].handle=w->copy[output[i].handle].mirror->handle;
+    for(unsigned i=0;i<nh;i++) {
+        struct sgfx_bo *b=command_bo(w,ids[i]);
+        if(b && b->bytes>(256u*1024u) && !b->cpu_dirty)ids[i]|=SGPU_GRAPHICS_HANDLE_SKIP_CLEAN;
+    }
     result->sequence=seq=sgfx_submit(c,output,count,ids,nh+w->copy_count);
     if(!seq) {command_fail(w,SGFX_CMD_IO);goto done;}
     result->submitted=true;

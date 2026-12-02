@@ -132,6 +132,14 @@ void sgfx_ui_TexSubImage2D(void *context,GLenum target,GLint level,GLint x,GLint
     if(!sgfx_ui_bind(context))return;
     glTexSubImage2D(sgfx_ui_target(context,target),level,x,y,width,height,format,type,pixels);
 }
+void sgfx_ui_CompressedTexImage2D(void *context,GLenum target,GLint level,GLenum internalformat,
+    GLsizei width,GLsizei height,GLint border,GLsizei imageSize,const void *data)
+{
+    if(!sgfx_ui_bind(context))return;target=sgfx_ui_target(context,target);
+    GLint texture=0;glGetIntegerv(GL_TEXTURE_BINDING_2D,&texture);
+    if(target==GL_TEXTURE_2D && !sgfx_ui_context_forget(context,(GLuint)texture))return;
+    glCompressedTexImage2D(target,level,internalformat,width,height,border,imageSize,data);
+}
 void sgfx_ui_TexParameteri(void *context,GLenum target,GLenum pname,GLint value)
 {if(sgfx_ui_bind(context))glTexParameteri(sgfx_ui_target(context,target),pname,value);}
 void sgfx_ui_FramebufferTexture2DEXT(void *context,GLenum target,GLenum attachment,GLenum textarget,GLuint texture,GLint level)

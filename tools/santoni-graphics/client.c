@@ -1,7 +1,7 @@
 #include "client.h"
 #include <limits.h>
 #include <string.h>
-_Static_assert(sizeof(struct sgpu_graphics_wire_submit)==2064,"graphics submit wire ABI must remain pointer-free v1");
+_Static_assert(sizeof(struct sgpu_graphics_wire_submit)==2832,"graphics submit wire ABI must remain pointer-free v1");
 static bool live(const struct sgfx_client *c)
 {return c && c->initialized && !c->failed && !c->closed;}
 static bool failed(struct sgfx_client *c) {c->failed=true;return false;}
@@ -41,7 +41,7 @@ struct sgfx_bo *sgfx_new(struct sgfx_client *c,uint32_t bytes,uint32_t flags)
         if(output[1]<old+span+page && old<output[1]+rounded+page) {failed(c);return NULL;}
     }
     /* Preserve the kernel lease before a failed/malformed mapping response. */
-    struct sgfx_bo *bo=&c->bo[slot];*bo=(struct sgfx_bo){(uint32_t)output[0],(uint32_t)output[1],bytes,flags,NULL};
+    struct sgfx_bo *bo=&c->bo[slot];*bo=(struct sgfx_bo){(uint32_t)output[0],(uint32_t)output[1],bytes,flags,NULL,true};
     uint64_t length=0;
     if(!c->transport.map(c->transport.context,bo->handle,&bo->cpu,&length) || !bo->cpu ||
         ((uintptr_t)bo->cpu&(page-1)) || length!=rounded || (uintptr_t)bo->cpu>UINTPTR_MAX-rounded) {
@@ -63,6 +63,12 @@ bool sgfx_cpu_prep(struct sgfx_client *c,uint32_t handle)
     if(c->submitted!=c->completed && !sgfx_wait(c,c->submitted))return false;
     uint64_t input=handle;return call(c,SG_GFX_CPU_PREP,&input,1,NULL,0,NULL,0);
 }
+void sgfx_mark_dirty(struct sgfx_client *c,uint32_t handle)
+{
+    if(!live(c))return;
+    struct sgfx_bo *bo=lookup(c,handle&~SGPU_GRAPHICS_HANDLE_SKIP_CLEAN);
+    if(bo)bo->cpu_dirty=true;
+}
 bool sgfx_free(struct sgfx_client *c,uint32_t handle)
 {
     if(!live(c))return false;
@@ -79,12 +85,13 @@ uint32_t sgfx_submit(struct sgfx_client *c,const struct sgpu_graphics_wire_ib *i
     if(!live(c) || !ibs || !handles || !ni || ni>SGPU_GRAPHICS_UAPI_IBS || !nb ||
         nb>SGPU_GRAPHICS_UAPI_HANDLES || c->submitted==UINT32_MAX || c->submitted!=c->completed)return 0;
     for(unsigned i=0;i<nb;i++) {
-        if(!lookup(c,handles[i]))return 0;
-        for(unsigned j=0;j<i;j++)if(handles[i]==handles[j])return 0;
+        uint32_t hi=handles[i]&~SGPU_GRAPHICS_HANDLE_SKIP_CLEAN;
+        if(!lookup(c,hi))return 0;
+        for(unsigned j=0;j<i;j++)if(hi==(handles[j]&~SGPU_GRAPHICS_HANDLE_SKIP_CLEAN))return 0;
     }
     for(unsigned i=0;i<ni;i++) {
         struct sgfx_bo *bo=lookup(c,ibs[i].handle);bool listed=false;
-        for(unsigned j=0;j<nb;j++)if(handles[j]==ibs[i].handle)listed=true;
+        for(unsigned j=0;j<nb;j++)if((handles[j]&~SGPU_GRAPHICS_HANDLE_SKIP_CLEAN)==ibs[i].handle)listed=true;
         if(!bo || !listed || bo->bytes>c->info[7] || !ibs[i].bytes || ((ibs[i].offset|ibs[i].bytes)&3) ||
             ibs[i].offset>bo->bytes || ibs[i].bytes>bo->bytes-ibs[i].offset)return 0;
     }
@@ -93,6 +100,10 @@ uint32_t sgfx_submit(struct sgfx_client *c,const struct sgpu_graphics_wire_ib *i
     uint64_t output=0;
     if(!c->transport.call(c->transport.context,SG_GFX_SUBMIT,NULL,0,&output,1,&wire,sizeof(wire)))return 0;
     if(output!=c->submitted+1ull) {failed(c);return 0;}
+    for(unsigned i=0;i<nb;i++) {
+        struct sgfx_bo *bo=lookup(c,handles[i]&~SGPU_GRAPHICS_HANDLE_SKIP_CLEAN);
+        if(bo)bo->cpu_dirty=false;
+    }
     c->submitted=(uint32_t)output;return c->submitted;
 }
 void sgfx_close(struct sgfx_client *c)

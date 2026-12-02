@@ -2,7 +2,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
-struct imported_texture {uint32_t name,seed,last_used;size_t resident;void *surface;
+struct imported_texture {uint32_t name,seed,last_used,gl_format,gl_type;size_t resident;void *surface;
     bool inverted,dirty,evicted,target;struct sgfx_ui_context *producer;};
 struct sgfx_ui_group {
     bool used,live;
@@ -166,11 +166,13 @@ static bool transfer(struct sgfx_ui_context *c,struct imported_texture *t,bool o
     struct sgfx_ui_surface surface={0};uint32_t seed=0,saved=0,sequence=0;size_t packed=0;
     if(!c->surface.lock(t->surface,output,&surface,&seed))return failure(c,SGFX_UI_SURFACE,0);
     surface.flip_y=t->inverted;
+    surface.gl_format=t->gl_format;
+    surface.gl_type=t->gl_type;
     bool selected=false,ok=sgfx_ui_surface_valid(&surface,&packed);
     if(ok && (output || force || seed!=t->seed)) {
         selected=c->backend.select(c->backend.context,t->name,output,&saved);ok=selected;
         if(ok)ok=output?sgfx_ui_commit(&c->backend.transfer,&surface,&sequence):
-            (c->backend.transfer.finish(c->backend.transfer.context) && sgfx_ui_upload(&c->backend.transfer,&surface));
+            sgfx_ui_upload(&c->backend.transfer,&surface);
         if(!ok)failure(c,SGFX_UI_TRANSFER,0);
         if(selected) {bool restored=c->backend.restore(c->backend.context,saved,output);
             if(!restored)c->report.restore_failed=true;
@@ -194,7 +196,8 @@ static bool transfer(struct sgfx_ui_context *c,struct imported_texture *t,bool o
     }
     return true;
 }
-bool sgfx_ui_context_attach(struct sgfx_ui_context *c,uint32_t name,void *surface,bool inverted)
+bool sgfx_ui_context_attach_fmt(struct sgfx_ui_context *c,uint32_t name,void *surface,bool inverted,
+    uint32_t gl_format,uint32_t gl_type)
 {
     pthread_mutex_lock(&registry);bool ok=false;
     if(!ready(c) || !name || !surface)goto done;
@@ -202,7 +205,7 @@ bool sgfx_ui_context_attach(struct sgfx_ui_context *c,uint32_t name,void *surfac
     if(t && t->dirty && !transfer(c,t,true,false))goto done;
     if(!t)for(unsigned i=0;i<SGFX_UI_TEXTURES;i++)if(!c->group->texture[i].name) {t=&c->group->texture[i];break;}
     if(!t) {failure(c,SGFX_UI_CAPACITY,0);goto done;}
-    struct imported_texture replacement={.name=name,.surface=surface,.inverted=inverted};
+    struct imported_texture replacement={.name=name,.gl_format=gl_format,.gl_type=gl_type,.surface=surface,.inverted=inverted};
     c->surface.retain(surface);
     if(!transfer(c,&replacement,false,true)) {c->surface.release(surface);goto done;}
     if(t->surface)c->surface.release(t->surface);
@@ -210,6 +213,8 @@ bool sgfx_ui_context_attach(struct sgfx_ui_context *c,uint32_t name,void *surfac
 done:
     pthread_mutex_unlock(&registry);return ok;
 }
+bool sgfx_ui_context_attach(struct sgfx_ui_context *c,uint32_t name,void *surface,bool inverted)
+{return sgfx_ui_context_attach_fmt(c,name,surface,inverted,0u,0u);}
 bool sgfx_ui_context_refresh(struct sgfx_ui_context *c,uint32_t name)
 {
     pthread_mutex_lock(&registry);bool ok=false;

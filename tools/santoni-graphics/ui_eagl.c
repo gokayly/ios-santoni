@@ -72,7 +72,7 @@ static bool lock_surface(void *opaque,bool write,struct sgfx_ui_surface *out,uin
     *out=(struct sgfx_ui_surface){
         .base=base,.allocation_bytes=alloc,.offset=0,
         .width=(uint32_t)width,.height=(uint32_t)height,.stride=(uint32_t)stride,
-        .format=fmt,.flip_y=false,.alpha_first=(fmt==SGFX_UI_WRAPPED)
+        .format=fmt,.flip_y=false,.alpha_first=false
     };
     return true;
 }
@@ -258,13 +258,22 @@ static unsigned long get_parameter(id self,SEL command,uint32_t name,int32_t *va
     if(!value)return 0x271e;
     *value=0;if(++gp_seen<=16){fprintf(stderr,"UGG EAGL: getParam #%u name=0x%x -> 0x2710\n",gp_seen,name);(void)fflush(stderr);}return 0x2710;
 }
-static bool attach_surface(struct sgfx_ui_context *c,IOSurfaceRef surface,unsigned long target,bool inverted)
+static bool attach_surface(struct sgfx_ui_context *c,IOSurfaceRef surface,unsigned long target,
+    bool inverted,uint32_t gl_format,uint32_t gl_type)
 {
-    static unsigned att_seen;
+    static unsigned att_seen,wrap_seen;
+    unsigned surf_fmt=surface?(unsigned)IOSurfaceGetPixelFormat(surface):0u;
     if(++att_seen<=10) {
-        fprintf(stderr,"UGG EAGL: attach_surface #%u target=0x%lx %zux%zu fmt=0x%08x bpe=%zu inv=%d\n",
+        fprintf(stderr,"UGG EAGL: attach_surface #%u target=0x%lx %zux%zu fmt=0x%08x bpe=%zu gl=0x%x/0x%x inv=%d\n",
             att_seen,target,surface?IOSurfaceGetWidth(surface):0,surface?IOSurfaceGetHeight(surface):0,
-            surface?(unsigned)IOSurfaceGetPixelFormat(surface):0u,surface?IOSurfaceGetBytesPerElement(surface):0,(int)inverted);
+            surf_fmt,surface?IOSurfaceGetBytesPerElement(surface):0,gl_format,gl_type,(int)inverted);
+        (void)fflush(stderr);
+    }
+    if(surface && surf_fmt==0u && ++wrap_seen<=16) {
+        fprintf(stderr,"UGG EAGL: wrapped #%u %zux%zu bpe=%zu bpr=%zu gl_fmt=0x%x gl_type=0x%x inv=%d\n",
+            wrap_seen,IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),
+            IOSurfaceGetBytesPerElement(surface),IOSurfaceGetBytesPerRow(surface),
+            gl_format,gl_type,(int)inverted);
         (void)fflush(stderr);
     }
     if(!sgfx_ui_bind(c) || !surface || (target!=GL_TEXTURE_2D && target!=GL_TEXTURE_RECTANGLE)) {
@@ -280,7 +289,7 @@ static bool attach_surface(struct sgfx_ui_context *c,IOSurfaceRef surface,unsign
     }
     GLint texture=0;sgfx_ui_target(c,(GLenum)target);glGetIntegerv(GL_TEXTURE_BINDING_2D,&texture);
     GLenum err=glGetError();
-    bool ok=texture>0 && err==GL_NO_ERROR && sgfx_ui_context_attach(c,(uint32_t)texture,surface,inverted);
+    bool ok=texture>0 && err==GL_NO_ERROR && sgfx_ui_context_attach_fmt(c,(uint32_t)texture,surface,inverted,gl_format,gl_type);
     if(!ok) {
         static unsigned att_fail;
         if(++att_fail<=12) {
@@ -308,7 +317,8 @@ static bool texture_surface(id self,SEL command,IOSurfaceRef surface,unsigned lo
         format==0x1906 || format==0x1909 || format==0x190a ||
         format==0x1903 || format==0x8227 || format==0x8c42);
     bool type_ok=(type==GL_UNSIGNED_BYTE || type==0x140b || type==0x8d61 ||
-        type==0x1406 || type==0x8368 || type==0x8363 || type==0x8033 || type==0x8034);
+        type==0x1406 || type==0x8368 || type==0x8363 || type==0x8033 || type==0x8034 ||
+        type==0x8035 || type==0x8367);
     if(!surface || plane || width!=IOSurfaceGetWidth(surface) || height!=IOSurfaceGetHeight(surface) ||
         !int_ok || !fmt_ok || !type_ok) {
         static unsigned rej_count;
@@ -319,13 +329,13 @@ static bool texture_surface(id self,SEL command,IOSurfaceRef surface,unsigned lo
         }
         return false;
     }
-    return attach_surface(c,surface,target,inverted);
+    return attach_surface(c,surface,target,inverted,(uint32_t)format,(uint32_t)type);
 }
 static bool attach(id self,SEL command,unsigned long target,IOSurfaceRef surface,bool inverted)
 {
     struct sgfx_ui_context *c=sgfx_ui_context_lookup(self);
     if(!c)return ((bool (*)(id,SEL,unsigned long,IOSurfaceRef,bool))original_attach)(self,command,target,surface,inverted);
-    return attach_surface(c,surface,target,inverted);
+    return attach_surface(c,surface,target,inverted,0u,0u);
 }
 static id retain_object(id object)
 {return object?((id (*)(id,SEL))objc_msgSend)(object,sel_registerName("retain")):nil;}

@@ -62,6 +62,21 @@ static bool gl_upload(void *context,uint32_t width,uint32_t height,const uint8_t
         (GLsizei)width,(GLsizei)height,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
     bool ok=gl_ok(c);bool restored=pixel_end(c,false,&saved);return ok && restored;
 }
+static int gl_upload_direct(void *context,uint32_t width,uint32_t height,uint32_t stride,
+    uint32_t gl_fmt,const uint8_t *pixels)
+{
+    struct sgfx_ui_gl *c=context;
+    unsigned api=sgfx_gles_api(c->gles);
+    if((stride&3u)!=0u || (api<3 && stride!=width*4u))return 0;
+    struct pixel_state saved={0};
+    if(!gl_current(c) || !pixel_begin(c,false,&saved))return -1;
+    if(api>=3 && stride!=width*4u)glPixelStorei(GL_UNPACK_ROW_LENGTH,(GLint)(stride/4u));
+    GLint internal=(gl_fmt==0x80e1u)?0x80e1:(api>=3?GL_RGBA8:GL_RGBA);
+    glTexImage2D(GL_TEXTURE_2D,0,internal,(GLsizei)width,(GLsizei)height,0,
+        (GLenum)gl_fmt,GL_UNSIGNED_BYTE,pixels);
+    bool ok=gl_ok(c);bool restored=pixel_end(c,false,&saved);
+    return (ok && restored)?1:-1;
+}
 static bool gl_readback(void *context,uint32_t width,uint32_t height,uint8_t *pixels)
 {
     struct sgfx_ui_gl *c=context;struct pixel_state saved={0};
@@ -76,8 +91,30 @@ static bool gl_readback(void *context,uint32_t width,uint32_t height,uint8_t *pi
     glReadPixels(0,0,(GLsizei)width,(GLsizei)height,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
     bool ok=gl_ok(c);bool restored=pixel_end(c,true,&saved);return ok && restored;
 }
+static int gl_readback_bgra(void *context,uint32_t width,uint32_t height,uint32_t stride,uint8_t *pixels)
+{
+    struct sgfx_ui_gl *c=context;
+    unsigned api=sgfx_gles_api(c->gles);
+    if((stride&3u)!=0u || (api<3 && stride!=width*4u))return 0;
+    struct pixel_state saved={0};
+    if(!gl_current(c) || !pixel_begin(c,true,&saved))return -1;
+    GLenum status=glCheckFramebufferStatus(api>=3?GL_READ_FRAMEBUFFER:GL_FRAMEBUFFER);
+    if(status!=GL_FRAMEBUFFER_COMPLETE) {
+        if(!c->first_framebuffer_status)c->first_framebuffer_status=status;
+        c->failed=true;(void)pixel_end(c,true,&saved);return -1;
+    }
+    if(api>=3 && stride!=width*4u)glPixelStorei(GL_PACK_ROW_LENGTH,(GLint)(stride/4u));
+    glReadPixels(0,0,(GLsizei)width,(GLsizei)height,0x80e1u,GL_UNSIGNED_BYTE,pixels);
+    bool ok=gl_ok(c);bool restored=pixel_end(c,true,&saved);
+    return (ok && restored)?1:-1;
+}
 bool sgfx_ui_gl_ops(struct sgfx_ui_gl *context,struct sgfx_ui_transfer_ops *ops)
 {
     if(!context || !ops || !context->gles || context->failed)return false;
-    *ops=(struct sgfx_ui_transfer_ops){context,gl_upload,gl_finish,gl_readback,gl_fence};return true;
+    *ops=(struct sgfx_ui_transfer_ops){
+        .context=context,.upload_rgba=gl_upload,.finish=gl_finish,
+        .read_rgba=gl_readback,.fence_status=gl_fence,
+        .upload_direct=gl_upload_direct,.read_bgra=gl_readback_bgra
+    };
+    return true;
 }

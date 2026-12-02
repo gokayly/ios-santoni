@@ -29,6 +29,7 @@ void sgfx_ui_BindTexture(void *,GLenum,GLuint);
 void sgfx_ui_DeleteTextures(void *,GLsizei,const GLuint *);
 void sgfx_ui_TexImage2D(void *,GLenum,GLint,GLint,GLsizei,GLsizei,GLint,GLenum,GLenum,const void *);
 void sgfx_ui_TexSubImage2D(void *,GLenum,GLint,GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,const void *);
+void sgfx_ui_CompressedTexImage2D(void *,GLenum,GLint,GLenum,GLsizei,GLsizei,GLint,GLsizei,const void *);
 void sgfx_ui_TexParameteri(void *,GLenum,GLenum,GLint);
 void sgfx_ui_FramebufferTexture2DEXT(void *,GLenum,GLenum,GLenum,GLuint,GLint);
 void sgfx_ui_BindFramebufferEXT(void *,GLenum,GLuint);

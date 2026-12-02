@@ -33,7 +33,7 @@ PRIVATE_PROTOTYPES={
 SPECIAL={name:'sgfx_ui_'+name[2:] for name in (
     'glDeleteObjectARB','glGetObjectParameterivARB','glGetInfoLogARB','glGetAttachedObjectsARB',
     'glGetHandleARB','glFlush','glFinish','glFinishObjectAPPLE','glTestObjectAPPLE',
-    'glBindTexture','glDeleteTextures','glTexImage2D','glTexSubImage2D','glTexParameteri',
+    'glBindTexture','glDeleteTextures','glTexImage2D','glTexSubImage2D','glCompressedTexImage2D','glTexParameteri',
     'glFramebufferTexture2DEXT','glBindFramebufferEXT','glShaderSourceARB','glLinkProgramARB',
     'glDrawArrays','glDrawElements','glDrawArraysInstanced','glDrawElementsInstanced',
     'glClear','glClearBufferiv','glClearBufferuiv','glClearBufferfv','glClearBufferfi',

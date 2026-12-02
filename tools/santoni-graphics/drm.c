@@ -73,7 +73,9 @@ void *sgfx_drm_bo_map(int fd,uint64_t offset,size_t length)
     if(live(fd) && length)for(unsigned i=0;i<SGPU_GRAPHICS_UAPI_HANDLES;i++) {
         const struct sgfx_bo *b=&client.bo[i];
         if(b->handle && offset==(uint64_t)b->handle<<32 && length<=b->bytes) {
-            p=sgfx_msm_map(&client,offset);break;
+            p=sgfx_msm_map(&client,offset);
+            if(p)sgfx_mark_dirty(&client,b->handle);
+            break;
         }
     }
     if(!p)errno=live(fd)?EINVAL:EBADF;
@@ -81,6 +83,12 @@ void *sgfx_drm_bo_map(int fd,uint64_t offset,size_t length)
 }
 void sgfx_drm_bo_unmap(void *p,size_t length)
 {(void)p;(void)length;} /* The managed CPU alias belongs to GEM_CLOSE/last close. */
+void sgfx_drm_bo_mark_dirty(int fd,uint32_t handle)
+{
+    pthread_mutex_lock(&lock);
+    if(live(fd))sgfx_mark_dirty(&client,handle);
+    pthread_mutex_unlock(&lock);
+}
 int drmOpenWithType(const char *name,const char *busid,int type)
 {
     if(!name || strcmp(name,"msm") || busid || type!=DRM_NODE_RENDER)return result(-EINVAL);
