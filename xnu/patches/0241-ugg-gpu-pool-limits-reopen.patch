@@ -1,16 +1,13 @@
-Subject: [PATCH 0241] ugg/gpu: expand limits, fix stability/clock, eliminate O(N^2) & SMMU/TLB submit stalls
+Subject: [PATCH 0241] ugg/gpu: v30 IR3 swz, 112MiB pool, skip map TLB flush & RO reclean, 266MHz
 
-Fix Adreno 505 GPU stability, responsiveness, and performance:
-1. Use stable 266.7 MHz GFX3D clock (GPLL0/3) safe at boot voltage instead of 400 MHz.
-2. Eliminate O(N^2) PA uniqueness scans in sgpu_graphics_memory_valid(), sgpu_graphics_hw_change(),
-   and gfx_pool_init() (previously 50M-235M iterations per texture/session).
-3. Eliminate 20-68x per-submit CP halt/SMMU disable/256KiB L3 clean/5x 37K PTE scan storms:
-   clean only modified L3 cache lines and issue direct SMMU TLBIASID/TLBSYNC while idle.
-4. Use fast_idle in publish/idle, O(1) wired gfx_page_pa(), single bo_valid + single validate_ibs,
-   low-latency 10us spin-yield in poll(), and remove redundant per-ioctl VFS vn_getpath().
+v30 GPU stability, compatibility, and performance:
+1. Admit Adreno A5xx IR3 swz (opc_cat1=2, 0x24000000_00000000) used by Mesa ir3_ra.
+2. Expand public BO pool from 80 MiB to 112 MiB (fixes frame 259 10 MiB BO OOM).
+3. Skip SMMU TLB flush on map into invalid PTEs & skip redundant D-cache clean on unchanged RO BOs.
+4. Keep stable 266.7 MHz GFX3D clock (GPLL0/3), O(1) wired PA, low-latency poll, fast_idle.
 
 diff --git a/bsd/dev/santoni_gpu_core.c b/bsd/dev/santoni_gpu_core.c
-index ca750a5..562b972 100644
+index ca750a5..db04d74 100644
 --- a/bsd/dev/santoni_gpu_core.c
 +++ b/bsd/dev/santoni_gpu_core.c
 @@ -25,7 +25,7 @@
@@ -49,7 +46,7 @@ index ca750a5..562b972 100644
      sgpu_graphics_hw.initialized=ok=true;
  done:
      p->report=saved_report;return ok;
-@@ -3153,18 +3160,24 @@ static bool __attribute__((noinline)) sgpu_graphics_hw_change(uint32_t va,const
+@@ -3153,18 +3160,26 @@ static bool __attribute__((noinline)) sgpu_graphics_hw_change(uint32_t va,const
      for(unsigned i=0;i<pages;i++) {
          if(pa) {
              if(expected[first+i] || (pa[i]&(SGPU_PAGE-1)) || pa[i]<SGPU_DMA_MIN ||
@@ -71,17 +68,19 @@ index ca750a5..562b972 100644
 +    uintptr_t cstart=((uintptr_t)&l3[first])&~(uintptr_t)63u;
 +    uintptr_t cend=(((uintptr_t)&l3[first+pages])+63u)&~(uintptr_t)63u;
 +    p->ops->clean(p->ops->ctx,(const void *)cstart,(uint32_t)(cend-cstart));
-+    if (!checked_write32(p,SG_SMMU,SG_CB_TLBIASID,0,1) ||
-+        !checked_write32(p,SG_SMMU,SG_CB_TLBSYNC,0,0) ||
-+        !poll(p,SG_SMMU,SG_CB_TLBSTATUS,1,0,10000)) {
-+        sgpu_graphics_hw_fail(SG_TLB_TIMEOUT);
-+        goto done;
++    if (!pa) {
++        if (!checked_write32(p,SG_SMMU,SG_CB_TLBIASID,0,1) ||
++            !checked_write32(p,SG_SMMU,SG_CB_TLBSYNC,0,0) ||
++            !poll(p,SG_SMMU,SG_CB_TLBSTATUS,1,0,10000)) {
++            sgpu_graphics_hw_fail(SG_TLB_TIMEOUT);
++            goto done;
++        }
 +    }
 +    ok=true;
  done:
      p->report=saved;return ok;
  }
-@@ -3180,6 +3193,23 @@ void __attribute__((noinline)) sgpu_graphics_hw_invalidate(const void *address,u
+@@ -3180,6 +3195,23 @@ void __attribute__((noinline)) sgpu_graphics_hw_invalidate(const void *address,u
  {if(sgpu_graphics_hw_ready() && address && bytes)session_core.ops.invalidate(session_core.ops.ctx,address,bytes);}
  void __attribute__((noinline)) sgpu_graphics_hw_invalidate_fence(void)
  {if(sgpu_graphics_hw_ready())session_core.ops.invalidate(session_core.ops.ctx,sgpu_graphics_hw_fence_va(),64);}
@@ -105,7 +104,7 @@ index ca750a5..562b972 100644
  uint32_t __attribute__((noinline)) sgpu_graphics_hw_fence(void)
  {return sgpu_graphics_hw_ready()?*(volatile uint32_t *)(void *)sgpu_graphics_hw_fence_va():~0u;}
  bool __attribute__((noinline)) sgpu_graphics_hw_faulted(void)
-@@ -3194,7 +3224,7 @@ bool __attribute__((noinline)) sgpu_graphics_hw_idle(void)
+@@ -3194,7 +3226,7 @@ bool __attribute__((noinline)) sgpu_graphics_hw_idle(void)
  {
      if(!sgpu_graphics_hw_ready())return false;
      struct probe *p=&session_core.p;struct sgpu_report *saved=p->report;p->report=&sgpu_graphics_hw.report;
@@ -114,7 +113,7 @@ index ca750a5..562b972 100644
      if(ok)sgpu_graphics_hw.pending=0;
      else sgpu_graphics_hw_fail(SG_BAD_MEMORY);
      p->report=saved;return ok;
-@@ -3217,18 +3247,14 @@ bool __attribute__((noinline)) sgpu_graphics_hw_publish(const struct sgpu_graphi
+@@ -3217,18 +3249,14 @@ bool __attribute__((noinline)) sgpu_graphics_hw_publish(const struct sgpu_graphi
      out[n++]=sgpu_packet7(0x26,0);
      struct probe *p=&session_core.p;struct sgpu_report *saved=p->report;p->report=&sgpu_graphics_hw.report;
      bool ok=false;
@@ -192,7 +191,7 @@ index a6cf0b8..20b1791 100644
      if(D_TEX_TILE_MODE(words) || D_TEX_SAMPLES(words) ||
          !sgpu_tex_fmt_info(D_TEX_FMT(words),&bw,&bh,&bb) ||
 diff --git a/bsd/dev/santoni_gpu_graphics.c b/bsd/dev/santoni_gpu_graphics.c
-index b9e7d79..2c3ffd1 100644
+index b9e7d79..f9fa52f 100644
 --- a/bsd/dev/santoni_gpu_graphics.c
 +++ b/bsd/dev/santoni_gpu_graphics.c
 @@ -9,7 +9,7 @@
@@ -231,7 +230,7 @@ index b9e7d79..2c3ffd1 100644
      uint32_t snapshot_sources[SGPU_GRAPHICS_IBS],command_snapshot[SGPU_GRAPHICS_IBS];
      memcpy(input,ibs,ni*sizeof(input[0]));memcpy(ids,handles,nb*sizeof(ids[0]));
      for (uint32_t i=0;i<nb;i++) {
-@@ -284,11 +282,6 @@ uint32_t CLIENT_FN sgpu_graphics_submit(struct sgpu_graphics *c, uint64_t owner,
+@@ -284,34 +282,17 @@ uint32_t CLIENT_FN sgpu_graphics_submit(struct sgpu_graphics *c, uint64_t owner,
          if (!c->ops.validate_ib(c->ops.ctx,(const uint32_t *)(const void *)(snapshot->memory.va+input[i].offset),
              input[i].bytes/4,ranges,nb)) {sgpu_graphics_drop_snapshots(c);return 0;}
      }
@@ -242,8 +241,14 @@ index b9e7d79..2c3ffd1 100644
 -        if (!sgpu_graphics_bo_valid(c,sgpu_graphics_lookup(c,c->snapshots[i]))) return 0;
      uint32_t seq=c->submitted+1;c->submitted=seq;c->active=seq;
      for (uint32_t i=0;i<nb;i++) {
-         struct sgpu_graphics_bo *b=sgpu_graphics_lookup(c,ids[i]);b->last_sequence=seq;
-@@ -298,20 +291,6 @@ uint32_t CLIENT_FN sgpu_graphics_submit(struct sgpu_graphics *c, uint64_t owner,
+-        struct sgpu_graphics_bo *b=sgpu_graphics_lookup(c,ids[i]);b->last_sequence=seq;
+-        c->ops.clean(c->ops.ctx,b->memory.va,b->pages*SGPU_PAGE);
++        struct sgpu_graphics_bo *b=sgpu_graphics_lookup(c,ids[i]);
++        bool need_clean=(b->flags==SGPU_GRAPHICS_RW || b->last_sequence==0);
++        b->last_sequence=seq;
++        if (need_clean) c->ops.clean(c->ops.ctx,b->memory.va,b->pages*SGPU_PAGE);
+     }
+     for (uint32_t i=0;i<c->snapshot_count;i++) {
          struct sgpu_graphics_bo *b=sgpu_graphics_lookup(c,c->snapshots[i]);b->last_sequence=seq;
          c->ops.clean(c->ops.ctx,b->memory.va,b->pages*SGPU_PAGE);
      }
@@ -264,7 +269,7 @@ index b9e7d79..2c3ffd1 100644
      if (!c->ops.ready(c->ops.ctx)) {sgpu_graphics_fail(c,SG_GRAPHICS_OFF);return 0;}
      if (!c->ops.publish(c->ops.ctx,commands,ni,seq)) {sgpu_graphics_fail(c,SG_GRAPHICS_PUBLISH);return 0;}
      return seq;
-@@ -329,10 +308,9 @@ bool CLIENT_FN sgpu_graphics_wait(struct sgpu_graphics *c, uint64_t owner, uint3
+@@ -329,10 +310,9 @@ bool CLIENT_FN sgpu_graphics_wait(struct sgpu_graphics *c, uint64_t owner, uint3
          if (c->ops.faulted(c->ops.ctx)) return sgpu_graphics_fail(c,SG_GRAPHICS_FAULT);
          if (fence>c->active) return sgpu_graphics_fail(c,SG_GRAPHICS_FENCE);
          uint64_t now=c->ops.now_us(c->ops.ctx);
@@ -277,7 +282,7 @@ index b9e7d79..2c3ffd1 100644
                      c->ops.invalidate(c->ops.ctx,c->bo[j].memory.va,c->bo[j].pages*SGPU_PAGE);
              }
 diff --git a/bsd/dev/santoni_gpu_graphics.h b/bsd/dev/santoni_gpu_graphics.h
-index 323cdb2..74783ed 100644
+index 323cdb2..e4116fd 100644
 --- a/bsd/dev/santoni_gpu_graphics.h
 +++ b/bsd/dev/santoni_gpu_graphics.h
 @@ -5,8 +5,8 @@
@@ -301,7 +306,7 @@ index 323cdb2..74783ed 100644
  #define SGPU_GRAPHICS_WIDE_PAGES (SGPU_GRAPHICS_WIDE_BYTES/SGPU_PAGE)
  #define SGPU_GRAPHICS_PRIVATE_PAGES (SGPU_GRAPHICS_IBS*SGPU_GRAPHICS_IB_BYTES/SGPU_PAGE)
 -#define SGPU_GRAPHICS_WIDE_PUBLIC_PAGES (24u*1024u*1024u/SGPU_PAGE)
-+#define SGPU_GRAPHICS_WIDE_PUBLIC_PAGES (80u*1024u*1024u/SGPU_PAGE)
++#define SGPU_GRAPHICS_WIDE_PUBLIC_PAGES (112u*1024u*1024u/SGPU_PAGE)
  #define SGPU_GRAPHICS_MAX_PAGES (SGPU_GRAPHICS_WIDE_PUBLIC_PAGES+SGPU_GRAPHICS_PRIVATE_PAGES)
 -#define SGPU_GRAPHICS_WIDE_BO_BYTES (8u*1024u*1024u)
 +#define SGPU_GRAPHICS_WIDE_BO_BYTES (16u*1024u*1024u)
@@ -350,7 +355,7 @@ index 405330d..ff70475 100644
      SG_GFX_SUBMIT,SG_GFX_WAIT,SG_GFX_CPU_PREP,SG_GFX_CLOSE,SG_GFX_RENDERER_STATUS };
  /* Explicit connection roles. Legacy/admin role0 keeps its v1 behavior.
 diff --git a/bsd/dev/santoni_gpu_ir3.c b/bsd/dev/santoni_gpu_ir3.c
-index 8fffc8b..27e30ad 100644
+index 8fffc8b..5b2b470 100644
 --- a/bsd/dev/santoni_gpu_ir3.c
 +++ b/bsd/dev/santoni_gpu_ir3.c
 @@ -58,7 +58,7 @@ static bool SGPU_IR3_FN sgpu_ir3_reg(struct execution *e,uint32_t bank,uint32_t
@@ -371,7 +376,29 @@ index 8fffc8b..27e30ad 100644
      }
  }
  bool SGPU_IR3_FN sgpu_ir3_subset_diag(const uint32_t *words,uint32_t available,const struct sgpu_ir3_limits *limits,struct sgpu_ir3_result *result,struct sgpu_ir3_diag *diag)
-@@ -317,14 +317,14 @@ bool SGPU_IR3_FN sgpu_ir3_subset_diag(const uint32_t *words,uint32_t available,c
+@@ -227,6 +227,21 @@ bool SGPU_IR3_FN sgpu_ir3_subset_diag(const uint32_t *words,uint32_t available,c
+             }
+             break;
+         }
++        case IR3_SWZ: {
++            uint32_t sb=sgpu_ir3_type_is_half(IR3_CAT1_SRC_TYPE(value))?1u:0u;
++            uint32_t db=sgpu_ir3_type_is_half(IR3_CAT1_DST_TYPE(value))?1u:0u;
++            uint32_t s0=(uint32_t)(value&0xffu),s1=(uint32_t)((value>>8u)&0xffu);
++            uint32_t d0=IR3_CAT1_DST(value),d1=(uint32_t)((value>>16u)&0xffu);
++            if(IR3_CAT1_DST_REL(value))
++                return sgpu_ir3_diag_fail(diag,15u,i,value,0u,0u);
++            if(!sgpu_ir3_reg(&e,sb,s0,1u,READ_ALU,false) ||
++                !sgpu_ir3_reg(&e,sb,s1,1u,READ_ALU,false) ||
++                !sgpu_ir3_reg(&e,db,d0,1u,WRITE_ALU,false) ||
++                !sgpu_ir3_reg(&e,db,d1,1u,WRITE_ALU,false))
++                return sgpu_ir3_diag_fail(diag,16u,i,value,(e.reg_err<<24)|e.reg_d0,e.reg_d1);
++            r->steps++;
++            break;
++        }
+         case IR3_CAT2_1SRC:
+         case IR3_CAT2_2SRC: {
+             uint32_t repeat=IR3_CAT2_REPEAT(value),a=IR3_CAT2_SRC1_R(value),b=IR3_CAT2_SRC2_R(value),nops=0;
+@@ -317,14 +332,14 @@ bool SGPU_IR3_FN sgpu_ir3_subset_diag(const uint32_t *words,uint32_t available,c
              uint32_t mask=IR3_SAM_WRMASK(value),dst=IR3_SAM_DST(value);
              if(!mask)return sgpu_ir3_diag_fail(diag,29u,i,value,dst,0u);
              uint32_t coord=IR3_SAM_SRC1(value);
@@ -389,6 +416,27 @@ index 8fffc8b..27e30ad 100644
              if(need_samp)r->sampler_mask|=1u<<IR3_SAM_SAMP(value);
              if(need_tex)r->texture_mask|=1u<<IR3_SAM_TEX(value);
              r->samples++;r->steps++;break;
+diff --git a/bsd/dev/santoni_gpu_ir3_rules.h b/bsd/dev/santoni_gpu_ir3_rules.h
+index 1516d04..015e9ee 100644
+--- a/bsd/dev/santoni_gpu_ir3_rules.h
++++ b/bsd/dev/santoni_gpu_ir3_rules.h
+@@ -1,7 +1,7 @@
+ /* Generated from Mesa25.0.7 IR3 XML (Google, MIT); ugg QuartzCore/GLES2+3 subset. */
+ enum ir3_kind {
+     IR3_NOP,IR3_END,IR3_KILL,IR3_JUMP,IR3_BR,
+-    IR3_MOV_IMMED,IR3_MOV_CONST,IR3_MOV_GPR,
++    IR3_MOV_IMMED,IR3_MOV_CONST,IR3_MOV_GPR,IR3_SWZ,
+     IR3_CAT2_1SRC,IR3_CAT2_2SRC,IR3_BARY,IR3_FLAT,
+     IR3_CAT3_FULL,IR3_CAT3_HALF,
+     IR3_CAT4_SFU,
+@@ -19,6 +19,7 @@ static const struct ir3_rule rules[]={
+  {UINT64_C(0xe660040000000000),UINT64_C(0x2040000000000000),IR3_MOV_IMMED},/* mov/cov-immed */
+  {UINT64_C(0xe6600400fffff800),UINT64_C(0x2020000000000000),IR3_MOV_CONST},/* mov/cov-const */
+  {UINT64_C(0xe6600400fffffb00),UINT64_C(0x2000000000000000),IR3_MOV_GPR},  /* mov/cov-gpr */
++ {UINT64_C(0xe6600400ff000000),UINT64_C(0x2400000000000000),IR3_SWZ},      /* swz */
+  {UINT64_C(0xe7e4000000000000),UINT64_C(0x4720000000000000),IR3_BARY},     /* bary.f */
+  {UINT64_C(0xe7e4000000000000),UINT64_C(0x4724000000000000),IR3_FLAT},     /* flat.b */
+  {UINT64_C(0xe7e0000000000000),UINT64_C(0x4000000000000000),IR3_CAT2_2SRC},/* add.f */
 diff --git a/bsd/dev/santoni_gpu_pm4.h b/bsd/dev/santoni_gpu_pm4.h
 index 83008d4..6783c1c 100644
 --- a/bsd/dev/santoni_gpu_pm4.h

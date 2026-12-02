@@ -1,6 +1,24 @@
 #include "ui_surface.h"
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+static pthread_mutex_t staging_lock=PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *staging_buf;
+static size_t staging_cap;
+static uint8_t *staging_acquire(size_t size)
+{
+    pthread_mutex_lock(&staging_lock);
+    if(size>staging_cap) {
+        uint8_t *nb=realloc(staging_buf,size);
+        if(!nb) {pthread_mutex_unlock(&staging_lock);return NULL;}
+        staging_buf=nb;staging_cap=size;
+    }
+    return staging_buf;
+}
+static void staging_release(void) {pthread_mutex_unlock(&staging_lock);}
 static bool format_supported(uint32_t fmt)
 {
     return fmt==SGFX_UI_BGRA || fmt==SGFX_UI_WRAPPED ||
@@ -77,7 +95,17 @@ static void decode_row_to_rgba(const struct sgfx_ui_surface *s,unsigned row,uint
             dest[0]=source[3];dest[1]=source[2];dest[2]=source[1];dest[3]=source[0];
         }
     } else {
-        for(unsigned x=0;x<s->width;x++,source+=4,dest+=4) {
+        unsigned x=0;
+#if defined(__aarch64__)
+        for(;x+16u<=s->width;x+=16u,source+=64,dest+=64) {
+            uint8x16x4_t v=vld4q_u8(source);
+            uint8x16_t tmp=v.val[0];
+            v.val[0]=v.val[2];
+            v.val[2]=tmp;
+            vst4q_u8(dest,v);
+        }
+#endif
+        for(;x<s->width;x++,source+=4,dest+=4) {
             dest[0]=source[2];dest[1]=source[1];dest[2]=source[0];dest[3]=source[3];
         }
     }
@@ -108,7 +136,17 @@ static void encode_row_from_rgba(const struct sgfx_ui_surface *s,unsigned row,co
             dest[0]=source[3];dest[1]=source[2];dest[2]=source[1];dest[3]=source[0];
         }
     } else {
-        for(unsigned x=0;x<s->width;x++,source+=4,dest+=4) {
+        unsigned x=0;
+#if defined(__aarch64__)
+        for(;x+16u<=s->width;x+=16u,source+=64,dest+=64) {
+            uint8x16x4_t v=vld4q_u8(source);
+            uint8x16_t tmp=v.val[0];
+            v.val[0]=v.val[2];
+            v.val[2]=tmp;
+            vst4q_u8(dest,v);
+        }
+#endif
+        for(;x<s->width;x++,source+=4,dest+=4) {
             dest[0]=source[2];dest[1]=source[1];dest[2]=source[0];dest[3]=source[3];
         }
     }
@@ -119,13 +157,13 @@ bool sgfx_ui_upload(const struct sgfx_ui_transfer_ops *ops,const struct sgfx_ui_
     if(!transfer_ops(ops,false) || !sgfx_ui_surface_valid(surface,&size))return false;
     struct sgfx_ui_surface s=*surface;uint32_t sequence;
     if(!completed_fence(ops,&sequence))return false;
-    uint8_t *pixels=malloc(size);if(!pixels)return false;
+    uint8_t *pixels=staging_acquire(size);if(!pixels)return false;
     for(unsigned y=0;y<s.height;y++) {
         unsigned row=s.flip_y?s.height-1u-y:y;
         decode_row_to_rgba(&s,row,pixels+(size_t)y*s.width*4u);
     }
     bool ok=ops->upload_rgba(ops->context,s.width,s.height,pixels);
-    free(pixels);return ok;
+    staging_release();return ok;
 }
 bool sgfx_ui_commit(const struct sgfx_ui_transfer_ops *ops,const struct sgfx_ui_surface *surface,uint32_t *sequence)
 {
@@ -135,7 +173,7 @@ bool sgfx_ui_commit(const struct sgfx_ui_transfer_ops *ops,const struct sgfx_ui_
     if(!ops->fence_status(ops->context,&before,&prior_completed) || prior_completed>before ||
         !ops->finish(ops->context) ||
         !completed_fence(ops,&finished) || finished<before)return false;
-    uint8_t *pixels=malloc(size);if(!pixels)return false;
+    uint8_t *pixels=staging_acquire(size);if(!pixels)return false;
     bool ok=ops->read_rgba(ops->context,s.width,s.height,pixels) &&
         completed_fence(ops,&after) && after>=finished && after!=0;
     if(ok) {
@@ -145,5 +183,5 @@ bool sgfx_ui_commit(const struct sgfx_ui_transfer_ops *ops,const struct sgfx_ui_
         }
         *sequence=after;
     }
-    free(pixels);return ok;
+    staging_release();return ok;
 }

@@ -64,7 +64,7 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, native=False):
+def build(seed=None, qemu=False, native=False, iphone8=False):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
     phys_base, mem_size = PHYS_BASE, MEM_SIZE
     gicd, gicc, timebase = (QEMU_GICD, QEMU_GICC, QEMU_TIMEBASE) if qemu else (GICD, GICC, TIMEBASE)
@@ -186,8 +186,8 @@ def build(seed=None, qemu=False, native=False):
             ph(),
             ('device_type', cstr('display-subsystem')),
             ('compatible', cstr('sweet,display')),
-            ('canvas-width', u32(720 if native else 1125)),
-            ('canvas-height', u32(1280 if native else 2436)),
+            ('canvas-width', u32(750 if iphone8 else (720 if native else 1125))),
+            ('canvas-height', u32(1334 if iphone8 else (1280 if native else 2436))),
         ])])
 
     fbcon = node('sweet-fbcon', [
@@ -257,7 +257,7 @@ if __name__ == '__main__':
     if len(sys.argv) < 2:
         print("Usage: mkadt.py OUT.adt [--dump] [--qemu] [--native]", file=sys.stderr)
         sys.exit(1)
-    root = build(qemu='--qemu' in sys.argv, native='--native' in sys.argv)
+    root = build(qemu='--qemu' in sys.argv, native='--native' in sys.argv, iphone8='--750p' in sys.argv)
     blob = adt.serialize(root)
     out_path = sys.argv[1]
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)

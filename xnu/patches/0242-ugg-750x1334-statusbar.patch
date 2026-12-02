@@ -1,0 +1,147 @@
+Subject: [PATCH 0242] ugg/fb: present 750x1334 (@2x iPhone 6/7/8/SE) scaled to 720x1280 to fix rdar:45025538 red status bar
+
+With sweetfb_native=2 on 720x1280 24-bit panels, AppleCLCD presents 750x1334
+(375x667 pt @2x) and scales the shadow buffer cleanly to 720x1280 in blitPanel().
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index eeb7d99..6a2b400 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -144,6 +144,7 @@ class AppleCLCD : public IOMobileFramebuffer {
+ public:
+ 	uint64_t      fPhys;
+ 	uint32_t      fWidth, fHeight, fRowBytes;
++	uint32_t      fBufW, fBufH;             /* shadow compose surface dimensions */
+ 	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
+ 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
+ 	uintptr_t     fPixels;          /* kernel alias of the composed 32-bit frame */
+@@ -307,18 +308,29 @@ AppleCLCD::start(IOService *provider)
+ 		return false;
+ 	}
+ 	/* Layers are always composed in 32-bit BGRA; the panel may be 24-bit. */
+-	fRowBytes = fWidth * 4;
++	fBufW = fWidth;
++	fBufH = fHeight;
+ 	int native = 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
+-	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
+-		fLogicalW = SWEET_FB_LOGICAL_W;
+-		fLogicalH = SWEET_FB_LOGICAL_H;
++	if (native == 2 && fBpp == 3 && fWidth == 720 && fHeight == 1280) {
++		/* Present real iPhone 6/7/8/SE 750x1334 (375x667pt @2x) and scale to 720x1280
++		 * in blitPanel() so UIKit draws the real status bar instead of rdar:45025538. */
++		fLogicalW = fBufW = 750;
++		fLogicalH = fBufH = 1334;
++		fOffX = 0;
++		fOffY = 0;
++	} else {
++		if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
++			fLogicalW = SWEET_FB_LOGICAL_W;
++			fLogicalH = SWEET_FB_LOGICAL_H;
++		}
++		/* x rounded down to 4 pixels: the panel window must start 16-byte aligned (MDP fetch) */
++		fOffX = ((int32_t)(fLogicalW - fWidth) / 2) & ~3;
++		fOffY = (int32_t)(fLogicalH - fHeight) / 2;
+ 	}
+-	/* x rounded down to 4 pixels: the panel window must start 16-byte aligned (MDP fetch) */
+-	fOffX = ((int32_t)(fLogicalW - fWidth) / 2) & ~3;
+-	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
++	fRowBytes = fBufW * 4;
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	if (fBpp == 4) {
+@@ -333,7 +345,7 @@ AppleCLCD::start(IOService *provider)
+ 		 * straight into it. Publish a 32-bit shadow frame instead, compose
+ 		 * the layers there, and convert it to the panel in blitPanel().
+ 		 */
+-		fSurface = sweet_surface_create_buffer(fWidth, fHeight, fRowBytes,
++		fSurface = sweet_surface_create_buffer(fBufW, fBufH, fRowBytes,
+ 		    SWEET_FB_FORMAT_BGRA);
+ 		fPanelMem = IOMemoryDescriptor::withPhysicalAddress(fPhys,
+ 		    ((vm_size_t)fPanelStride * fHeight + page_size - 1) & ~(vm_size_t)(page_size - 1),
+@@ -543,9 +555,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		}
+ 		IOLockUnlock(fb->fLock);
+ 		if (step <= 6) {
+-			for (uint32_t y = 0; y < fb->fHeight; y++) {
++			for (uint32_t y = 0; y < fb->fBufH; y++) {
+ 				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
+-				for (uint32_t x = 0; x < fb->fWidth; x++) {
++				for (uint32_t x = 0; x < fb->fBufW; x++) {
+ 					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
+ 				}
+ 			}
+@@ -700,14 +712,53 @@ sweet_bgra_to_bgr24(uintptr_t panel, uint32_t panelStride, const uint8_t *src,
+ 	}
+ }
+ 
++static void
++sweet_bgra_to_bgr24_scaled(uintptr_t panel, uint32_t panelStride, const uint8_t *src,
++    uint32_t srcStride, uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH)
++{
++	uint32_t xmap[720];
++	uint32_t mapW = dstW <= 720u ? dstW : 0u;
++	for (uint32_t x = 0; x < mapW; x++) {
++		xmap[x] = (x * srcW) / dstW;
++	}
++	for (uint32_t y = 0; y < dstH; y++) {
++		uint32_t sy = (y * srcH) / dstH;
++		const uint32_t *in = (const uint32_t *)(src + (uint64_t)sy * srcStride);
++		volatile uint8_t *out = (volatile uint8_t *)(panel + (uint64_t)y * panelStride);
++		uint32_t x = 0;
++		if (mapW == dstW && ((uintptr_t)out & 3u) == 0) {
++			for (; x + 4 <= dstW; x += 4, out += 12) {
++				uint32_t a = in[xmap[x]], b = in[xmap[x + 1]], c = in[xmap[x + 2]], d = in[xmap[x + 3]];
++				volatile uint32_t *words = (volatile uint32_t *)out;
++				words[0] = (a & 0x00ffffffu) | (b << 24);
++				words[1] = ((b >> 8) & 0x0000ffffu) | (c << 16);
++				words[2] = ((c >> 16) & 0x000000ffu) | (d << 8);
++			}
++		}
++		for (; x < dstW; x++) {
++			uint32_t sx = mapW == dstW ? xmap[x] : (x * srcW) / dstW;
++			uint32_t p = in[sx];
++			out[0] = (uint8_t)p;
++			out[1] = (uint8_t)(p >> 8);
++			out[2] = (uint8_t)(p >> 16);
++			out += 3;
++		}
++	}
++}
++
+ void
+ AppleCLCD::blitPanel()
+ {
+ 	if (fBpp != 3 || fPanelVA == 0 || fPixels == 0) {
+ 		return;
+ 	}
+-	sweet_bgra_to_bgr24(fPanelVA, fPanelStride, (const uint8_t *)fPixels,
+-	    fRowBytes, fWidth, fHeight);
++	if (fBufW != fWidth || fBufH != fHeight) {
++		sweet_bgra_to_bgr24_scaled(fPanelVA, fPanelStride, (const uint8_t *)fPixels,
++		    fRowBytes, fBufW, fBufH, fWidth, fHeight);
++	} else {
++		sweet_bgra_to_bgr24(fPanelVA, fPanelStride, (const uint8_t *)fPixels,
++		    fRowBytes, fWidth, fHeight);
++	}
+ 	/* Write-combining memory: complete the stores before the panel fetches. */
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+@@ -1240,11 +1291,11 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (h > (int32_t)s->height - sy) {
+ 			h = (int32_t)s->height - sy;
+ 		}
+-		if (w > (int32_t)fWidth - dx) {
+-			w = (int32_t)fWidth - dx;
++		if (w > (int32_t)fBufW - dx) {
++			w = (int32_t)fBufW - dx;
+ 		}
+-		if (h > (int32_t)fHeight - dy) {
+-			h = (int32_t)fHeight - dy;
++		if (h > (int32_t)fBufH - dy) {
++			h = (int32_t)fBufH - dy;
+ 		}
+ 		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
+ 		    (uint64_t)(sx + w) * 4;
