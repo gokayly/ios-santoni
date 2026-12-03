@@ -340,7 +340,7 @@ index e198eba..49be783 100644
 +bool sgpu_texture_subset_sorted(const uint32_t *,uint32_t,const struct sgpu_descriptor_range *,uint32_t,struct sgpu_texture_result *);
  #endif
 diff --git a/bsd/dev/santoni_gpu_graphics.c b/bsd/dev/santoni_gpu_graphics.c
-index b9e7d79..854a751 100644
+index b9e7d79..b9fa247 100644
 --- a/bsd/dev/santoni_gpu_graphics.c
 +++ b/bsd/dev/santoni_gpu_graphics.c
 @@ -9,7 +9,7 @@
@@ -461,7 +461,7 @@ index b9e7d79..854a751 100644
      while (slot<SGPU_GRAPHICS_BOS && c->bo[slot].live) slot++;
 -    uint32_t first=sgpu_graphics_run(c->va_used,c->va_pages,1,pages+1);
 -    uint32_t physical=sgpu_graphics_run(c->physical_used,c->physical_pages,0,pages);
-+    bool small=(!private_ib && pages<=16u);
++    bool small=(!private_ib && pages<256u);
 +    uint32_t first=sgpu_graphics_run(c->va_used,c->va_pages,1,pages+1,small || private_ib);
 +    uint32_t physical=sgpu_graphics_run(c->physical_used,c->physical_pages,0,pages,small);
      if (slot==SGPU_GRAPHICS_BOS || first==c->va_pages || physical==c->physical_pages) return 0;
@@ -1407,7 +1407,7 @@ index ad81d6c..678aad8 100644
  static bool GVM_FN gvm_memory_valid(struct gvm *v,const struct gvm_memory *m,const struct gvm_ops *ops)
  {
 diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
-index c20d18d..31e7e90 100644
+index c20d18d..befd90a 100644
 --- a/iokit/Kernel/arm/SantoniGraphics.cpp
 +++ b/iokit/Kernel/arm/SantoniGraphics.cpp
 @@ -50,6 +50,11 @@ static struct {
@@ -1437,7 +1437,7 @@ index c20d18d..31e7e90 100644
 -    for (uint32_t i=0;i<=p->pages-pages;i++) {
 -        uint32_t j=0;for (;j<pages && !p->used[i+j];j++) {}
 -        if (j==pages) {first=i;break;}i+=j;
-+    if (!private_ib && pages<=16u) {
++    if (!private_ib && pages<256u) {
 +        uint32_t i=p->pages-pages;
 +        for (;;) {
 +            uint32_t j=pages;while (j>0 && !p->used[i+j-1]) j--;
@@ -1601,7 +1601,24 @@ index c20d18d..31e7e90 100644
      uint64_t owner=(uint64_t)(uintptr_t)fTask;sgpu_graphics_range info;
      uint64_t arg=in?a->scalarInput[0]:0;
      switch (selector) {
-@@ -413,14 +452,15 @@ IOReturn SantoniGraphicsClient::externalMethod(uint32_t selector,IOExternalMetho
+@@ -403,7 +442,15 @@ IOReturn SantoniGraphicsClient::externalMethod(uint32_t selector,IOExternalMetho
+             uint32_t handle=sgpu_graphics_new(&gfx.core,owner,(uint32_t)arg,(uint32_t)a->scalarInput[1]);
+             if (handle && sgpu_graphics_info(&gfx.core,owner,handle,&info)) {
+                 output[0]=handle;output[1]=info.gpu_va;output[2]=info.bytes;output[3]=handle;result=kIOReturnSuccess;
+-            } else result=kIOReturnNoMemory;
++            } else {
++                static uint32_t oom_logs=0;
++                if (oom_logs<8u) {
++                    oom_logs++;
++                    IOLog("SANTONI GPU: BO_NEW OOM #%u bytes=%u ret_pages=%u/%u\n",
++                        oom_logs,(uint32_t)arg,gfx.core.retained_pages,gfx.core.physical_pages);
++                }
++                result=kIOReturnNoMemory;
++            }
+         }break;
+     case SG_GFX_FREE:
+         if(arg && arg<=UINT32_MAX)result=sgpu_graphics_free(&gfx.core,owner,(uint32_t)arg)?kIOReturnSuccess:kIOReturnBusy;
+@@ -413,14 +460,15 @@ IOReturn SantoniGraphicsClient::externalMethod(uint32_t selector,IOExternalMetho
              output[0]=info.gpu_va;output[1]=info.bytes;output[2]=info.flags;result=kIOReturnSuccess;
          }break;
      case SG_GFX_SUBMIT: {
@@ -1619,7 +1636,7 @@ index c20d18d..31e7e90 100644
                  ibs[i]={request.ib[i].handle,request.ib[i].offset,request.ib[i].bytes};
              uint32_t seq=sgpu_graphics_submit(&gfx.core,owner,ibs,request.ibs,request.handle,request.handles);
              if(seq) {output[0]=seq;result=kIOReturnSuccess;}else {
-@@ -436,16 +476,38 @@ IOReturn SantoniGraphicsClient::externalMethod(uint32_t selector,IOExternalMetho
+@@ -436,16 +484,38 @@ IOReturn SantoniGraphicsClient::externalMethod(uint32_t selector,IOExternalMetho
          }break;
      }
      case SG_GFX_WAIT:
