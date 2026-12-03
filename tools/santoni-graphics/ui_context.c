@@ -32,6 +32,7 @@ struct sgfx_ui_context {
     struct sgfx_ui_group *group;
     uint64_t prof_last_us;
     uint32_t prof_last_frame;
+    uint32_t prof_src_flush,prof_src_bind,prof_src_refresh,prof_src_other,prof_ref_skip;
 };
 /* Never recycle macro addresses: late GLI calls cannot resolve to a new object.
  * A destroyed context consumes only this bounded CPU record, not live DMA. */
@@ -39,7 +40,7 @@ static struct sgfx_ui_context contexts[SGFX_UI_CONTEXTS];
 static struct sgfx_ui_group groups[SGFX_UI_CONTEXTS];
 static pthread_mutex_t registry=PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local struct sgfx_ui_context *current;
-static bool flush(struct sgfx_ui_context *);
+static bool flush(struct sgfx_ui_context *,bool);
 static bool known(struct sgfx_ui_context *c)
 {
     for(unsigned i=0;i<SGFX_UI_CONTEXTS;i++)if(c==&contexts[i])return c->used;
@@ -136,7 +137,7 @@ bool sgfx_ui_context_bind(struct sgfx_ui_context *c)
     if(current==c && (!c || (c->owned && pthread_equal(c->owner,pthread_self())))) {ok=true;goto done;}
     struct sgfx_ui_context *old=current;
     bool old_mine=old && old->live && old->owned && pthread_equal(old->owner,pthread_self());
-    if(old_mine && !old->report.first_failure && !old->group->first_failure && !flush(old))goto done;
+    if(old_mine && !old->report.first_failure && !old->group->first_failure && !flush(old,true))goto done;
     if(c) {
         bool migrated=c->owned && !pthread_equal(c->owner,pthread_self());
         if(!c->backend.current(c->backend.context,true)) {
@@ -181,7 +182,7 @@ static struct imported_texture *find(struct sgfx_ui_context *c,uint32_t name)
     for(unsigned i=0;i<SGFX_UI_TEXTURES;i++)if(c->group->texture[i].name==name)return &c->group->texture[i];
     return NULL;
 }
-static bool transfer(struct sgfx_ui_context *c,struct imported_texture *t,bool output,bool force)
+static bool transfer_ex(struct sgfx_ui_context *c,struct imported_texture *t,bool output,bool force,unsigned src)
 {
     /* A peer's unsubmitted work must be synchronized by its own context.
      * Never claim fresh pixels by finishing the wrong thread's GL queue. */
@@ -211,9 +212,14 @@ static bool transfer(struct sgfx_ui_context *c,struct imported_texture *t,bool o
     if(!output) {t->evicted=false;t->resident=t->target?0:packed;}
     else {
         t->dirty=false;t->producer=NULL;t->target=true;t->resident=0;c->report.frames++;c->report.sequence=sequence;
+        if(src==0u)c->prof_src_flush++;
+        else if(src==1u)c->prof_src_bind++;
+        else if(src==2u)c->prof_src_refresh++;
+        else c->prof_src_other++;
 #if defined(__APPLE__)
         if(c->report.frames==1) {
             c->prof_last_us=ui_ctx_now_us();c->prof_last_frame=1;
+            c->prof_src_flush=c->prof_src_bind=c->prof_src_refresh=c->prof_src_other=c->prof_ref_skip=0;
             sgfx_ui_commit_prof(NULL,NULL,NULL);
         }
 #endif
@@ -229,8 +235,10 @@ static bool transfer(struct sgfx_ui_context *c,struct imported_texture *t,bool o
                 double fps=dt_us?(double)df*1000000.0/(double)dt_us:0.0;
                 double avg_fin=cnt?(double)fin_us/(double)cnt*0.001:0.0;
                 double avg_rb=cnt?(double)rb_us/(double)cnt*0.001:0.0;
-                fprintf(stderr,"UGG EAGL: committed frame=%u seq=%u %ux%u fmt=0x%08x avg_frame=%.2fms (%.1ffps) finish=%.2fms readback=%.2fms\n",
-                    c->report.frames,sequence,surface.width,surface.height,surface.format,avg_frame,fps,avg_fin,avg_rb);
+                fprintf(stderr,"UGG EAGL: committed frame=%u seq=%u %ux%u fmt=0x%08x avg_frame=%.2fms (%.1ffps) finish=%.2fms readback=%.2fms src=%u/%u/%u/%u rskip=%u\n",
+                    c->report.frames,sequence,surface.width,surface.height,surface.format,avg_frame,fps,avg_fin,avg_rb,
+                    c->prof_src_flush,c->prof_src_bind,c->prof_src_refresh,c->prof_src_other,c->prof_ref_skip);
+                c->prof_src_flush=c->prof_src_bind=c->prof_src_refresh=c->prof_src_other=c->prof_ref_skip=0;
             } else
 #endif
             {
@@ -242,6 +250,8 @@ static bool transfer(struct sgfx_ui_context *c,struct imported_texture *t,bool o
     }
     return true;
 }
+static bool transfer(struct sgfx_ui_context *c,struct imported_texture *t,bool output,bool force)
+{return transfer_ex(c,t,output,force,3u);}
 bool sgfx_ui_context_attach_fmt(struct sgfx_ui_context *c,uint32_t name,void *surface,bool inverted,
     uint32_t gl_format,uint32_t gl_type)
 {
@@ -272,11 +282,17 @@ bool sgfx_ui_context_refresh(struct sgfx_ui_context *c,uint32_t name)
             ok=true;
         } else {
             t->last_used=c->group->frame;
-            if(!t->dirty && !t->evicted && c->surface.get_seed &&
+            if(t->dirty && !t->evicted && t->producer==c) {
+                /* Same context rendered into this GPU texture and has not
+                 * flushed yet: GPU memory already holds the latest pixels.
+                 * Keep t->dirty=true so flush() commits to IOSurface later. */
+                c->prof_ref_skip++;
+                ok=true;
+            } else if(!t->dirty && !t->evicted && c->surface.get_seed &&
                 c->surface.get_seed(t->surface)==t->seed) {
                 ok=true;
             } else {
-                ok=(!t->dirty || transfer(c,t,true,false)) && transfer(c,t,false,t->evicted);
+                ok=(!t->dirty || transfer_ex(c,t,true,false,2u)) && transfer_ex(c,t,false,t->evicted,2u);
             }
         }
     }
@@ -312,11 +328,11 @@ static void evict_over_budget(struct sgfx_ui_context *c)
         oldest->evicted=true;
     }
 }
-static bool flush(struct sgfx_ui_context *c)
+static bool flush(struct sgfx_ui_context *c,bool from_bind)
 {
     bool dirty=false;
     for(unsigned i=0;i<SGFX_UI_TEXTURES;i++)if(c->group->texture[i].dirty) {
-        dirty=true;if(!transfer(c,&c->group->texture[i],true,false))return false;
+        dirty=true;if(!transfer_ex(c,&c->group->texture[i],true,false,from_bind?1u:0u))return false;
     }
     if(!dirty && !c->backend.transfer.finish(c->backend.transfer.context))return failure(c,SGFX_UI_TRANSFER,0);
     c->group->frame++;
@@ -324,7 +340,7 @@ static bool flush(struct sgfx_ui_context *c)
     return true;
 }
 bool sgfx_ui_context_flush(struct sgfx_ui_context *c)
-{pthread_mutex_lock(&registry);bool ok=ready(c) && flush(c);pthread_mutex_unlock(&registry);return ok;}
+{pthread_mutex_lock(&registry);bool ok=ready(c) && flush(c,false);pthread_mutex_unlock(&registry);return ok;}
 bool sgfx_ui_context_forget(struct sgfx_ui_context *c,uint32_t name)
 {
     pthread_mutex_lock(&registry);bool ok=ready(c);
@@ -345,7 +361,7 @@ bool sgfx_ui_context_destroy(struct sgfx_ui_context *c)
      * state for process teardown. They are never retried by deallocation. */
     if(c->report.first_failure || c->group->first_failure)goto done;
     if(c->owned) {
-        if(!flush(c) || !c->backend.current(c->backend.context,false)) {failure(c,SGFX_UI_BIND,0);goto done;}
+        if(!flush(c,false) || !c->backend.current(c->backend.context,false)) {failure(c,SGFX_UI_BIND,0);goto done;}
         current=NULL;c->owned=false;
     } else {
         for(unsigned i=0;i<SGFX_UI_TEXTURES;i++)if(c->group->texture[i].dirty)goto done;

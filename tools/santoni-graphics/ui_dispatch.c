@@ -305,16 +305,21 @@ void sgfx_ui_LinkProgramARB(void *context,GLhandleARB object)
     if(n_rect>0) {
         programs[index].scale=programs[index].scales[0];
         programs[index].sampler=programs[index].samplers[0];
-        if(m->group)m->group->any_rect_program=true;
+        if(m->group)__atomic_store_n(&m->group->any_rect_program,true,__ATOMIC_RELEASE);
         else m->any_rect_program=true;
     }
+    if(m->group) {
+        if(!__atomic_add_fetch(&m->group->meta_gen,1u,__ATOMIC_RELEASE))
+            __atomic_store_n(&m->group->meta_gen,1u,__ATOMIC_RELEASE);
+    } else if(!++m->meta_gen)m->meta_gen=1u;
+    m->last_prog_gen=0;
     sgfx_ui_mesa_meta_unlock(m);
 }
 static bool before_draw(void *context)
 {
     if(!sgfx_ui_bind(context))return false;
     struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);if(!m)return false;
-    bool has_rect=m->group?m->group->any_rect_program:m->any_rect_program;
+    bool has_rect=m->group?__atomic_load_n(&m->group->any_rect_program,__ATOMIC_ACQUIRE):m->any_rect_program;
     if(!has_rect && !m->rect_units_mask) {
         uint64_t mask=m->tex_units_mask;
         while(mask) {
@@ -328,58 +333,108 @@ static bool before_draw(void *context)
         }
         return true;
     }
-    GLint program=0,active=0;
-    glGetIntegerv(GL_CURRENT_PROGRAM,&program);glGetIntegerv(GL_ACTIVE_TEXTURE,&active);
-    sgfx_ui_mesa_meta_lock(m);struct sgfx_ui_program_record *programs=sgfx_ui_mesa_programs(m);
+    GLint program=0;
+    glGetIntegerv(GL_CURRENT_PROGRAM,&program);
     unsigned rect_count=0;GLint scales[SGFX_UI_RECT_SAMPLERS],samplers[SGFX_UI_RECT_SAMPLERS];
-    for(unsigned i=0;i<SGFX_UI_SHADERS;i++) {
-        if(program>0 && programs[i].name==(uint32_t)program) {
-            rect_count=programs[i].rect_count;
-            if(!rect_count && programs[i].scale>=0) {
-                rect_count=1;scales[0]=programs[i].scale;samplers[0]=programs[i].sampler;
-            } else {
-                for(unsigned k=0;k<rect_count && k<SGFX_UI_RECT_SAMPLERS;k++) {
-                    scales[k]=programs[i].scales[k];samplers[k]=programs[i].samplers[k];
+    uint32_t cur_gen=m->group?__atomic_load_n(&m->group->meta_gen,__ATOMIC_ACQUIRE):m->meta_gen;
+    if(program>0 && (uint32_t)program==m->last_prog_name && cur_gen!=0u && m->last_prog_gen==cur_gen) {
+        rect_count=m->last_prog_rect_count;
+        for(unsigned k=0;k<rect_count && k<SGFX_UI_RECT_SAMPLERS;k++) {
+            scales[k]=m->last_prog_scales[k];samplers[k]=m->last_prog_samplers[k];
+        }
+    } else if(program>0) {
+        sgfx_ui_mesa_meta_lock(m);struct sgfx_ui_program_record *programs=sgfx_ui_mesa_programs(m);
+        cur_gen=m->group?m->group->meta_gen:m->meta_gen;
+        for(unsigned i=0;i<SGFX_UI_SHADERS;i++) {
+            if(programs[i].name==(uint32_t)program) {
+                rect_count=programs[i].rect_count;
+                if(!rect_count && programs[i].scale>=0) {
+                    rect_count=1;scales[0]=programs[i].scale;samplers[0]=programs[i].sampler;
+                } else {
+                    for(unsigned k=0;k<rect_count && k<SGFX_UI_RECT_SAMPLERS;k++) {
+                        scales[k]=programs[i].scales[k];samplers[k]=programs[i].samplers[k];
+                    }
                 }
+                break;
             }
-            break;
+        }
+        sgfx_ui_mesa_meta_unlock(m);
+        if(cur_gen!=0u) {
+            m->last_prog_name=(uint32_t)program;
+            m->last_prog_gen=cur_gen;
+            m->last_prog_rect_count=rect_count;
+            for(unsigned k=0;k<rect_count && k<SGFX_UI_RECT_SAMPLERS;k++) {
+                m->last_prog_scales[k]=scales[k];m->last_prog_samplers[k]=samplers[k];
+            }
+        } else {
+            m->last_prog_name=0;
+            m->last_prog_gen=0;
         }
     }
-    sgfx_ui_mesa_meta_unlock(m);
+    if(!rect_count && !m->rect_units_mask) {
+        uint64_t mask=m->tex_units_mask;
+        while(mask) {
+            unsigned u=(unsigned)__builtin_ctzll(mask);
+            mask&=mask-1ull;
+            uint32_t tex=m->texture_2d[u];
+            if(tex) {
+                if(tex==m->last_dirty_tex)m->last_dirty_tex=0;
+                if(!sgfx_ui_context_refresh(context,tex))return false;
+            }
+        }
+        return true;
+    }
+    GLint active=0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE,&active);
     GLint rect_units[SGFX_UI_RECT_SAMPLERS];
+    uint64_t rect_unit_mask=0;
     for(unsigned k=0;k<rect_count;k++) {
         rect_units[k]=-1;
         if(scales[k]<0)continue;
         if(samplers[k]<0) {sgfx_ui_unsupported(context,65);return false;}
         glGetUniformiv((GLuint)program,samplers[k],&rect_units[k]);
         if(rect_units[k]<0 || (unsigned)rect_units[k]>=SGFX_UI_UNITS) {sgfx_ui_unsupported(context,65);return false;}
+        rect_unit_mask|=1ull<<(unsigned)rect_units[k];
     }
-    for(unsigned u=0;u<SGFX_UI_UNITS;u++) {
-        if((m->texture_2d[u] && !sgfx_ui_context_refresh(context,m->texture_2d[u])) ||
-            (m->texture_rect[u] && !sgfx_ui_context_refresh(context,m->texture_rect[u]))) {
-            glActiveTexture((GLenum)active);return false;
+    uint64_t umask=m->tex_units_mask|m->rect_units_mask|rect_unit_mask;
+    bool changed_active=false;
+    while(umask) {
+        unsigned u=(unsigned)__builtin_ctzll(umask);
+        umask&=umask-1ull;
+        if(m->texture_2d[u]) {
+            if(m->texture_2d[u]==m->last_dirty_tex)m->last_dirty_tex=0;
+            if(!sgfx_ui_context_refresh(context,m->texture_2d[u])) {
+                if(changed_active)glActiveTexture((GLenum)active);
+                return false;
+            }
+        }
+        if(m->texture_rect[u]) {
+            if(m->texture_rect[u]==m->last_dirty_tex)m->last_dirty_tex=0;
+            if(!sgfx_ui_context_refresh(context,m->texture_rect[u])) {
+                if(changed_active)glActiveTexture((GLenum)active);
+                return false;
+            }
         }
         GLint matched_scale=-1;
         for(unsigned k=0;k<rect_count;k++)if(rect_units[k]==(GLint)u && scales[k]>=0) {matched_scale=scales[k];break;}
-        if(m->texture_2d[u] || m->texture_rect[u] || matched_scale>=0) {
-            uint32_t bound_tex=(matched_scale>=0 && m->texture_rect[u])?m->texture_rect[u]:m->texture_2d[u];
-            glActiveTexture(GL_TEXTURE0+u);glBindTexture(GL_TEXTURE_2D,bound_tex);
-            for(unsigned k=0;k<rect_count;k++) {
-                if(rect_units[k]!=(GLint)u || scales[k]<0)continue;
-                GLint width=0,height=0;
-                if(bound_tex) {
-                    glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_WIDTH,&width);
-                    glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_HEIGHT,&height);
-                }
-                if(width<=0 || height<=0) {
-                    glUniform2f(scales[k],1.0f,1.0f);
-                    continue;
-                }
-                glUniform2f(scales[k],1.0f/(GLfloat)width,1.0f/(GLfloat)height);
+        uint32_t bound_tex=(matched_scale>=0 && m->texture_rect[u])?m->texture_rect[u]:m->texture_2d[u];
+        glActiveTexture(GL_TEXTURE0+u);changed_active=true;
+        glBindTexture(GL_TEXTURE_2D,bound_tex);
+        for(unsigned k=0;k<rect_count;k++) {
+            if(rect_units[k]!=(GLint)u || scales[k]<0)continue;
+            GLint width=0,height=0;
+            if(bound_tex) {
+                glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_WIDTH,&width);
+                glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_HEIGHT,&height);
             }
+            if(width<=0 || height<=0) {
+                glUniform2f(scales[k],1.0f,1.0f);
+                continue;
+            }
+            glUniform2f(scales[k],1.0f/(GLfloat)width,1.0f/(GLfloat)height);
         }
     }
-    glActiveTexture((GLenum)active);
+    if(changed_active)glActiveTexture((GLenum)active);
     return true;
 }
 static void after_draw(void *context)
