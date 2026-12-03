@@ -70,12 +70,11 @@ bool sgfx_drm_status(int fd,uint32_t *submitted,uint32_t *completed)
 void *sgfx_drm_bo_map(int fd,uint64_t offset,size_t length)
 {
     pthread_mutex_lock(&lock);void *p=NULL;
-    if(live(fd) && length)for(unsigned i=0;i<SGPU_GRAPHICS_UAPI_HANDLES;i++) {
-        const struct sgfx_bo *b=&client.bo[i];
-        if(b->handle && offset==(uint64_t)b->handle<<32 && length<=b->bytes) {
+    if(live(fd) && length && (offset&0xffffffffu)==0u) {
+        struct sgfx_bo *b=sgfx_lookup(&client,(uint32_t)(offset>>32));
+        if(b && length<=b->bytes) {
             p=sgfx_msm_map(&client,offset);
-            if(p)sgfx_mark_dirty(&client,b->handle);
-            break;
+            if(p)b->cpu_dirty=true;
         }
     }
     if(!p)errno=live(fd)?EINVAL:EBADF;

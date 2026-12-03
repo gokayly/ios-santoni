@@ -96,4 +96,5 @@ bool sgfx_ui_upload(const struct sgfx_ui_transfer_ops *,const struct sgfx_ui_sur
 /* Destination bytes change only after finish, readback and the post-readback
  * fence agree. Successful completion is a transfer result, not hardware proof. */
 bool sgfx_ui_commit(const struct sgfx_ui_transfer_ops *,const struct sgfx_ui_surface *,uint32_t *);
+void sgfx_ui_commit_prof(uint64_t *finish_us,uint64_t *readback_us,uint32_t *commits);
 #endif

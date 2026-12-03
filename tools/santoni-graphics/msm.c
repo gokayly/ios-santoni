@@ -8,8 +8,7 @@
 static struct sgfx_bo *msm_bo(struct sgfx_client *c,uint32_t handle)
 {
     if(!c || !c->initialized || c->failed || c->closed || !handle)return NULL;
-    for(unsigned i=0;i<SGPU_GRAPHICS_UAPI_HANDLES;i++)if(c->bo[i].handle==handle)return &c->bo[i];
-    return NULL;
+    return sgfx_lookup(c,handle);
 }
 bool sgfx_msm_render_ready(const struct sgfx_client *c)
 {return c && c->initialized && !c->failed && !c->closed && c->info[2]==0x05000500u && c->info[3]==139264 && (c->info[9]&1);}
@@ -116,18 +115,25 @@ int sgfx_msm_command(struct sgfx_client *c,unsigned long index,void *data,size_t
             (p->bos&7) || (p->cmds&7))return -EINVAL;
         const struct drm_msm_gem_submit_bo *bos=(const void *)(uintptr_t)p->bos;
         const struct drm_msm_gem_submit_cmd *cmds=(const void *)(uintptr_t)p->cmds;
-        uint32_t handles[SGPU_GRAPHICS_UAPI_HANDLES];struct sgpu_graphics_wire_ib roots[SGPU_GRAPHICS_UAPI_IBS];unsigned nr=0;
+        uint32_t handles[SGPU_GRAPHICS_UAPI_HANDLES];struct sgfx_bo *sub_bos[SGPU_GRAPHICS_UAPI_HANDLES];
+        struct sgpu_graphics_wire_ib roots[SGPU_GRAPHICS_UAPI_IBS];unsigned nr=0;
+        if(++c->msm_gen==0u) {
+            for(unsigned i=0;i<SGPU_GRAPHICS_UAPI_HANDLES;i++)c->bo[i].msm_seen=0;
+            c->msm_gen=1u;
+        }
+        uint32_t gen=c->msm_gen;
         for(unsigned i=0;i<p->nr_bos;i++) {
             struct sgfx_bo *b=msm_bo(c,bos[i].handle);
-            if(!b || !(bos[i].flags&(MSM_SUBMIT_BO_READ|MSM_SUBMIT_BO_WRITE)) || (bos[i].flags&~MSM_SUBMIT_BO_FLAGS) ||
+            if(!b || b->msm_seen==gen || !(bos[i].flags&(MSM_SUBMIT_BO_READ|MSM_SUBMIT_BO_WRITE)) || (bos[i].flags&~MSM_SUBMIT_BO_FLAGS) ||
                 ((bos[i].flags&MSM_SUBMIT_BO_WRITE) && b->flags==SGFX_READ))return -EINVAL;
+            b->msm_seen=gen;
+            sub_bos[i]=b;
             handles[i]=b->handle;
-            for(unsigned j=0;j<i;j++)if(handles[i]==handles[j])return -EINVAL;
         }
         for(unsigned i=0;i<p->nr_cmds;i++) {
             if(cmds[i].submit_idx>=p->nr_bos || cmds[i].pad || cmds[i].nr_relocs || cmds[i].relocs ||
                 !cmds[i].size || ((cmds[i].submit_offset|cmds[i].size)&3))return -EINVAL;
-            struct sgfx_bo *b=msm_bo(c,handles[cmds[i].submit_idx]);
+            struct sgfx_bo *b=sub_bos[cmds[i].submit_idx];
             if(cmds[i].submit_offset>b->bytes || cmds[i].size>b->bytes-cmds[i].submit_offset)return -EINVAL;
             if(cmds[i].type==MSM_SUBMIT_CMD_BUF)roots[nr++]=(struct sgpu_graphics_wire_ib){b->handle,cmds[i].submit_offset,cmds[i].size};
             else if(cmds[i].type!=MSM_SUBMIT_CMD_IB_TARGET_BUF)return -EOPNOTSUPP;

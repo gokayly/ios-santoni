@@ -48,7 +48,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,1307 @@
+@@ -0,0 +1,1355 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -600,17 +600,6 @@ new file mode 100644
 +	return plen;
 +}
 +
-+static uint32_t
-+ugg_smd_recv_pkt(const struct ugg_smd_chan *ch, uint8_t *buf, uint32_t cap, unsigned timeout_ms)
-+{
-+	for (unsigned ms = 0; ms < timeout_ms; ms += 10) {
-+		uint32_t plen = ugg_smd_try_recv_pkt(ch, buf, cap);
-+		if (plen > 0) return plen;
-+		ugg_wcnss_sleep_ms(10);
-+	}
-+	return 0;
-+}
-+
 +/*
 + * Self-contained RPM-SMD voter for WCN3680 Iris RF power rails + rf_clk2.
 + * Uses the proven MSM8937/8940 rpm_requests channel (edge 15, APCS1+0x08 bit 0,
@@ -781,21 +770,81 @@ new file mode 100644
 +	ugg_wcnss_sleep_ms(20);
 +}
 +
++#define UGG_WCNSS_VERSION_REQ       0x01000000u
++#define UGG_WCNSS_VERSION_RESP      0x01000001u
++#define UGG_WCNSS_DOWNLOAD_NV_REQ   0x01000002u
++#define UGG_WCNSS_DOWNLOAD_NV_RESP  0x01000003u
++#define UGG_WCNSS_VBAT_LEVEL_IND    0x01000008u
++#define UGG_WCNSS_CBC_COMPLETE_IND  0x0100000cu
++
++static uint32_t
++ugg_wcnss_ctrl_recv_type(const struct ugg_smd_chan *ch, uint32_t want_type,
++    uint8_t *buf, uint32_t cap, unsigned timeout_ms, bool *cbc_seen)
++{
++	unsigned elapsed = 0;
++	while (elapsed < timeout_ms) {
++		uint32_t plen = ugg_smd_try_recv_pkt(ch, buf, cap);
++		if (plen == 0) {
++			ugg_wcnss_sleep_ms(10);
++			elapsed += 10;
++			continue;
++		}
++		uint32_t mtype = 0, mlen = 0;
++		if (plen >= 8u) {
++			memcpy(&mtype, buf + 0, 4);
++			memcpy(&mlen, buf + 4, 4);
++		}
++		if (mtype == UGG_WCNSS_CBC_COMPLETE_IND) {
++			printf("UGG WCNSS: WCNSS_CTRL CBC_COMPLETE_IND (0x%08x len=%u)\n", mtype, plen);
++			if (cbc_seen != NULL) *cbc_seen = true;
++			if (want_type == UGG_WCNSS_CBC_COMPLETE_IND) return plen;
++			continue;
++		}
++		if (mtype == want_type) {
++			return plen;
++		}
++		printf("UGG WCNSS: WCNSS_CTRL skip msg type=0x%08x len=%u hdrlen=%u (want 0x%08x)\n",
++		    mtype, plen, mlen, want_type);
++	}
++	return 0;
++}
++
++static uint32_t
++ugg_wlan_ctrl_recv_type(const struct ugg_smd_chan *ch, uint16_t want_type,
++    uint8_t *buf, uint32_t cap, unsigned timeout_ms)
++{
++	unsigned elapsed = 0;
++	while (elapsed < timeout_ms) {
++		uint32_t plen = ugg_smd_try_recv_pkt(ch, buf, cap);
++		if (plen == 0) {
++			ugg_wcnss_sleep_ms(10);
++			elapsed += 10;
++			continue;
++		}
++		uint16_t mtype = 0;
++		if (plen >= 8u) memcpy(&mtype, buf + 0, 2);
++		if (mtype == want_type) return plen;
++		printf("UGG WCNSS: WLAN_CTRL skip msg type=%u len=%u (want %u)\n",
++		    mtype, plen, want_type);
++	}
++	return 0;
++}
++
 +static bool
 +ugg_wcnss_ctrl_setup(struct ugg_smd_chan *ch, uint8_t *nv, uint32_t nv_len)
 +{
 +	/* Linux drivers/soc/qcom/wcnss_ctrl.c:
 +	 * struct wcnss_msg_hdr { u32 type; u32 len; } (8 bytes)
-+	 * WCNSS_VERSION_REQ     = 0x01000000, WCNSS_VERSION_RESP     = 0x01000001
-+	 * WCNSS_DOWNLOAD_NV_REQ = 0x01000002, WCNSS_DOWNLOAD_NV_RESP = 0x01000003
-+	 * WCNSS_CBC_COMPLETE_IND = 0x01000004 */
-+	uint32_t ver_req[2] = { 0x01000000u, 8u };
++	 * Drain unsolicited indications (WCNSS_CBC_COMPLETE_IND 0x0100000c,
++	 * WCNSS_VBAT_LEVEL_IND 0x01000008) while matching expected responses. */
++	bool cbc_seen = false;
++	uint32_t ver_req[2] = { UGG_WCNSS_VERSION_REQ, 8u };
 +	ugg_smd_send_pkt(ch, ver_req, sizeof(ver_req), NULL, 0);
 +
 +	uint8_t pbuf[64];
-+	uint32_t plen = ugg_smd_recv_pkt(ch, pbuf, sizeof(pbuf), 3000);
++	uint32_t plen = ugg_wcnss_ctrl_recv_type(ch, UGG_WCNSS_VERSION_RESP, pbuf, sizeof(pbuf), 3000, &cbc_seen);
 +	if (plen == 0) {
-+		printf("UGG WCNSS: WCNSS_CTRL rx timeout (tx h=%u t=%u rx h=%u t=%u rx_st=%u)\n",
++		printf("UGG WCNSS: WCNSS_CTRL VERSION_RSP timeout (tx h=%u t=%u rx h=%u t=%u rx_st=%u)\n",
 +		    w_rd32(ch->txinfo, ch->head_off), w_rd32(ch->txinfo, ch->tail_off),
 +		    w_rd32(ch->rxinfo, ch->head_off), w_rd32(ch->rxinfo, ch->tail_off),
 +		    w_rd32(ch->rxinfo, 0));
@@ -806,10 +855,11 @@ new file mode 100644
 +		memcpy(&rtype, pbuf, 4);
 +		memcpy(&rlen, pbuf + 4, 4);
 +	}
-+	printf("UGG WCNSS: VERSION_RSP len=%u type=0x%08x hdrlen=%u ver=%u.%u.%u.%u\n",
++	printf("UGG WCNSS: VERSION_RSP len=%u type=0x%08x hdrlen=%u ver=%u.%u.%u.%u (cbc=%u)\n",
 +	    plen, rtype, rlen,
 +	    (plen > 8) ? pbuf[8] : 0u, (plen > 9) ? pbuf[9] : 0u,
-+	    (plen > 10) ? pbuf[10] : 0u, (plen > 11) ? pbuf[11] : 0u);
++	    (plen > 10) ? pbuf[10] : 0u, (plen > 11) ? pbuf[11] : 0u,
++	    cbc_seen ? 1u : 0u);
 +
 +	if (nv == NULL || nv_len == 0) return false;
 +	const uint8_t *p = nv;
@@ -822,7 +872,7 @@ new file mode 100644
 +		uint16_t is_last = (rem <= 3072u) ? 1u : 0u;
 +		uint32_t msg_len = 16u + chunk;
 +		uint8_t nhdr[16];
-+		uint32_t t = 0x01000002u;
++		uint32_t t = UGG_WCNSS_DOWNLOAD_NV_REQ;
 +		memcpy(nhdr + 0, &t, 4);
 +		memcpy(nhdr + 4, &msg_len, 4);
 +		memcpy(nhdr + 8, &frag, 2);
@@ -837,29 +887,27 @@ new file mode 100644
 +		frag++;
 +	}
 +	if (rem == 0) {
-+		uint32_t r = ugg_smd_recv_pkt(ch, pbuf, sizeof(pbuf), 5000);
++		uint32_t r = ugg_wcnss_ctrl_recv_type(ch, UGG_WCNSS_DOWNLOAD_NV_RESP, pbuf, sizeof(pbuf), 5000, &cbc_seen);
 +		if (r >= 9u) {
 +			uint32_t dt = 0, dl = 0;
 +			memcpy(&dt, pbuf + 0, 4);
 +			memcpy(&dl, pbuf + 4, 4);
 +			last_status = pbuf[8];
-+			printf("UGG WCNSS: NV_DOWNLOAD_RSP len=%u type=0x%08x hdrlen=%u status=%u\n",
-+			    r, dt, dl, last_status);
-+			nv_ok = (dt == 0x01000003u);
++			printf("UGG WCNSS: NV_DOWNLOAD_RSP len=%u type=0x%08x hdrlen=%u status=%u (cbc=%u)\n",
++			    r, dt, dl, last_status, cbc_seen ? 1u : 0u);
++			nv_ok = (dt == UGG_WCNSS_DOWNLOAD_NV_RESP && last_status != 0u);
 +		} else {
 +			printf("UGG WCNSS: NV_DOWNLOAD rsp timeout (r=%u tx h=%u t=%u rx h=%u t=%u)\n",
 +			    r, w_rd32(ch->txinfo, ch->head_off), w_rd32(ch->txinfo, ch->tail_off),
 +			    w_rd32(ch->rxinfo, ch->head_off), w_rd32(ch->rxinfo, ch->tail_off));
 +		}
 +	}
-+	printf("UGG WCNSS: NV_DOWNLOAD %s (%u B in %u frags, status=%u)\n",
-+	    nv_ok ? "OK" : "FAILED", nv_len, frag, last_status);
-+	if (nv_ok && last_status == 2u) {
-+		/* Wait up to 12 seconds for Cold Boot Calibration (WCNSS_CBC_COMPLETE_IND = 0x01000004) */
-+		uint32_t cbc = ugg_smd_recv_pkt(ch, pbuf, sizeof(pbuf), 12000);
-+		uint32_t ct = 0;
-+		if (cbc >= 8u) memcpy(&ct, pbuf, 4);
-+		printf("UGG WCNSS: CBC msg len=%u type=0x%08x\n", cbc, ct);
++	printf("UGG WCNSS: NV_DOWNLOAD %s (%u B in %u frags, status=%u, cbc=%u)\n",
++	    nv_ok ? "OK" : "FAILED", nv_len, frag, last_status, cbc_seen ? 1u : 0u);
++	if (nv_ok && !cbc_seen && last_status == 2u) {
++		/* Wait up to 12 seconds for Cold Boot Calibration (WCNSS_CBC_COMPLETE_IND = 0x0100000c) */
++		uint32_t cbc = ugg_wcnss_ctrl_recv_type(ch, UGG_WCNSS_CBC_COMPLETE_IND, pbuf, sizeof(pbuf), 12000, &cbc_seen);
++		printf("UGG WCNSS: CBC wait done len=%u cbc_seen=%u\n", cbc, cbc_seen ? 1u : 0u);
 +	}
 +	return nv_ok;
 +}
@@ -891,7 +939,7 @@ new file mode 100644
 +			printf("UGG WCNSS: HAL_DOWNLOAD_NV tx failed frag=%u\n", frag);
 +			return;
 +		}
-+		uint32_t rlen = ugg_smd_recv_pkt(ch, rbuf, sizeof(rbuf), 3000);
++		uint32_t rlen = ugg_wlan_ctrl_recv_type(ch, 56u, rbuf, sizeof(rbuf), 3000);
 +		uint16_t rt = 0;
 +		uint32_t st = 0xffffffffu;
 +		if (rlen >= 12u) {
@@ -939,7 +987,7 @@ new file mode 100644
 +
 +	uint8_t pbuf[256];
 +	bzero(pbuf, sizeof(pbuf));
-+	uint32_t plen = ugg_smd_recv_pkt(ch, pbuf, sizeof(pbuf), 3000);
++	uint32_t plen = ugg_wlan_ctrl_recv_type(ch, 1u, pbuf, sizeof(pbuf), 3000);
 +	if (plen >= 12u) {
 +		uint16_t mtype = 0, mver = 0, status = 0;
 +		uint32_t mlen = 0;
@@ -964,7 +1012,7 @@ new file mode 100644
 +			uint32_t caps_req[6] = { 175u, 24u, 0u, 0u, 0u, 0u };
 +			ugg_smd_send_pkt(ch, caps_req, sizeof(caps_req), NULL, 0);
 +			bzero(pbuf, sizeof(pbuf));
-+			uint32_t clen = ugg_smd_recv_pkt(ch, pbuf, sizeof(pbuf), 3000);
++			uint32_t clen = ugg_wlan_ctrl_recv_type(ch, 176u, pbuf, sizeof(pbuf), 3000);
 +			if (clen >= 24u) {
 +				uint16_t ct = 0;
 +				uint32_t fc[4];

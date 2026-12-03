@@ -5,9 +5,31 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+static uint64_t ui_surf_now_us(void)
+{
+    static mach_timebase_info_data_t tb;
+    if(!tb.denom)mach_timebase_info(&tb);
+    return (mach_absolute_time()*tb.numer)/(tb.denom*1000ull);
+}
+#else
+static uint64_t ui_surf_now_us(void) {return 0;}
+#endif
 static pthread_mutex_t staging_lock=PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *staging_buf;
 static size_t staging_cap;
+static uint64_t prof_finish_us,prof_readback_us;
+static uint32_t prof_commits;
+void sgfx_ui_commit_prof(uint64_t *finish_us,uint64_t *readback_us,uint32_t *commits)
+{
+    pthread_mutex_lock(&staging_lock);
+    if(finish_us)*finish_us=prof_finish_us;
+    if(readback_us)*readback_us=prof_readback_us;
+    if(commits)*commits=prof_commits;
+    prof_finish_us=0;prof_readback_us=0;prof_commits=0;
+    pthread_mutex_unlock(&staging_lock);
+}
 static uint8_t *staging_acquire(size_t size)
 {
     pthread_mutex_lock(&staging_lock);
@@ -247,15 +269,21 @@ bool sgfx_ui_commit(const struct sgfx_ui_transfer_ops *ops,const struct sgfx_ui_
     size_t size=0;
     if(!sequence || !transfer_ops(ops,true) || !sgfx_ui_surface_valid(surface,&size))return false;
     struct sgfx_ui_surface s=*surface;uint32_t before=0,prior_completed=0,finished=0,after=0;
+    uint64_t t0=ui_surf_now_us();
     if(!ops->fence_status(ops->context,&before,&prior_completed) || prior_completed>before ||
         !ops->finish(ops->context) ||
         !completed_fence(ops,&finished) || finished<before)return false;
+    uint64_t t1=ui_surf_now_us();
     /* Fast zero-copy direct BGRA readback straight into IOSurface memory. */
     if(ops->read_bgra && !s.flip_y && !s.alpha_first && (s.stride&3u)==0u &&
         (s.format==SGFX_UI_BGRA || (s.format==SGFX_UI_WRAPPED && (s.gl_format==0u || s.gl_format==0x80e1u)))) {
         int rc=ops->read_bgra(ops->context,s.width,s.height,s.stride,s.base+s.offset);
         if(rc>0) {
             if(completed_fence(ops,&after) && after>=finished && after!=0) {
+                uint64_t t2=ui_surf_now_us();
+                pthread_mutex_lock(&staging_lock);
+                prof_finish_us+=t1-t0;prof_readback_us+=t2-t1;prof_commits++;
+                pthread_mutex_unlock(&staging_lock);
                 *sequence=after;return true;
             }
             return false;
@@ -270,6 +298,8 @@ bool sgfx_ui_commit(const struct sgfx_ui_transfer_ops *ops,const struct sgfx_ui_
             unsigned row=s.flip_y?s.height-1u-y:y;
             encode_row_from_rgba(&s,row,pixels+(size_t)y*s.width*4u);
         }
+        uint64_t t2=ui_surf_now_us();
+        prof_finish_us+=t1-t0;prof_readback_us+=t2-t1;prof_commits++;
         *sequence=after;
     }
     staging_release();return ok;

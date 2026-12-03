@@ -2,6 +2,15 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+static uint64_t ui_ctx_now_us(void)
+{
+    static mach_timebase_info_data_t tb;
+    if(!tb.denom)mach_timebase_info(&tb);
+    return (mach_absolute_time()*tb.numer)/(tb.denom*1000ull);
+}
+#endif
 struct imported_texture {uint32_t name,seed,last_used,gl_format,gl_type;size_t resident;void *surface;
     bool inverted,dirty,evicted,target;struct sgfx_ui_context *producer;};
 struct sgfx_ui_group {
@@ -21,6 +30,8 @@ struct sgfx_ui_context {
     struct sgfx_ui_surface_ops surface;
     struct sgfx_ui_report report;
     struct sgfx_ui_group *group;
+    uint64_t prof_last_us;
+    uint32_t prof_last_frame;
 };
 /* Never recycle macro addresses: late GLI calls cannot resolve to a new object.
  * A destroyed context consumes only this bounded CPU record, not live DMA. */
@@ -200,9 +211,32 @@ static bool transfer(struct sgfx_ui_context *c,struct imported_texture *t,bool o
     if(!output) {t->evicted=false;t->resident=t->target?0:packed;}
     else {
         t->dirty=false;t->producer=NULL;t->target=true;t->resident=0;c->report.frames++;c->report.sequence=sequence;
+#if defined(__APPLE__)
+        if(c->report.frames==1) {
+            c->prof_last_us=ui_ctx_now_us();c->prof_last_frame=1;
+            sgfx_ui_commit_prof(NULL,NULL,NULL);
+        }
+#endif
         if(c->report.frames==1 || c->report.frames==10 || (c->report.frames%300u)==0) {
-            fprintf(stderr,"UGG EAGL: committed frame=%u seq=%u %ux%u fmt=0x%08x\n",
-                c->report.frames,sequence,surface.width,surface.height,surface.format);
+#if defined(__APPLE__)
+            if((c->report.frames%300u)==0 && c->report.frames>c->prof_last_frame) {
+                uint64_t now_us=ui_ctx_now_us(),fin_us=0,rb_us=0;uint32_t cnt=0;
+                sgfx_ui_commit_prof(&fin_us,&rb_us,&cnt);
+                uint64_t dt_us=now_us-c->prof_last_us;
+                uint32_t df=c->report.frames-c->prof_last_frame;
+                c->prof_last_us=now_us;c->prof_last_frame=c->report.frames;
+                double avg_frame=df?(double)dt_us/(double)df*0.001:0.0;
+                double fps=dt_us?(double)df*1000000.0/(double)dt_us:0.0;
+                double avg_fin=cnt?(double)fin_us/(double)cnt*0.001:0.0;
+                double avg_rb=cnt?(double)rb_us/(double)cnt*0.001:0.0;
+                fprintf(stderr,"UGG EAGL: committed frame=%u seq=%u %ux%u fmt=0x%08x avg_frame=%.2fms (%.1ffps) finish=%.2fms readback=%.2fms\n",
+                    c->report.frames,sequence,surface.width,surface.height,surface.format,avg_frame,fps,avg_fin,avg_rb);
+            } else
+#endif
+            {
+                fprintf(stderr,"UGG EAGL: committed frame=%u seq=%u %ux%u fmt=0x%08x\n",
+                    c->report.frames,sequence,surface.width,surface.height,surface.format);
+            }
             (void)fflush(stderr);
         }
     }
