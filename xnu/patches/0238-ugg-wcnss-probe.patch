@@ -48,7 +48,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,5167 @@
+@@ -0,0 +1,5223 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -2532,6 +2532,16 @@ new file mode 100644
 +	w_wr32(wf->dxe,
 +	    is_low ? (UGG_DXE_TX_LOW_OFF + UGG_DXE_CH_CTRL_OFF) : (UGG_DXE_TX_HIGH_OFF + UGG_DXE_CH_CTRL_OFF),
 +	    is_low ? UGG_DXE_DEF_CTL_TX_L : UGG_DXE_DEF_CTL_TX_H);
++	{
++		static bool logged_first_tx;
++		if (!logged_first_tx) {
++			logged_first_tx = true;
++			printf("UGG WCNSS: first DXE TX_%s pair=%u bd=0x%x pkt=0x%x len=%u ch_st=0x%08x\n",
++			    is_low ? "L" : "H", pair, bd_pa, pkt_pa, len,
++			    w_rd32(wf->dxe, (is_low ? UGG_DXE_TX_LOW_OFF : UGG_DXE_TX_HIGH_OFF) + UGG_DXE_CH_STATUS_OFF));
++			santoni_log_flush_now();
++		}
++	}
 +	return true;
 +}
 +
@@ -3899,36 +3909,58 @@ new file mode 100644
 +static errno_t
 +ugg_wifi_if_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
 +{
++	static uint32_t ioctl_dbg;
++	uint32_t rtype = (data != NULL && (cmd == SIOCGA8211 || cmd == SIOCSA8211)) ?
++	    ((const struct ugg_a8211req *)data)->req_type : 0u;
++	bool trace = (ioctl_dbg < 24u);
++	if (trace) {
++		ioctl_dbg++;
++		printf("UGG WCNSS: if_ioctl enter cmd=0x%lx t=%u\n", cmd, rtype);
++		santoni_log_flush_now();
++	}
++	errno_t ret = EOPNOTSUPP;
 +	if (cmd == SIOCGIFMEDIA || cmd == UGG_SIOCGIFMEDIA) {
-+		if (data == NULL) return EINVAL;
++		if (data == NULL) { ret = EINVAL; goto out; }
 +		struct ifmediareq *ifmr = (struct ifmediareq *)data;
 +		ifmr->ifm_current = IFM_IEEE80211 | IFM_AUTO;
 +		ifmr->ifm_active  = IFM_IEEE80211 | IFM_AUTO;
 +		ifmr->ifm_mask    = 0;
 +		ifmr->ifm_status  = IFM_AVALID | ((ugg_wf != NULL && ugg_wf->state == UGG_STA_UP) ? IFM_ACTIVE : 0);
 +		if (ifmr->ifm_count == 0) ifmr->ifm_count = 1;
-+		return 0;
++		ret = 0;
++		goto out;
 +	}
 +	if (cmd == SIOCGA8211) {
-+		if (data == NULL) return EINVAL;
-+		return ugg_wifi_a8211_get(ugg_wf, (struct ugg_a8211req *)data);
++		if (data == NULL) { ret = EINVAL; goto out; }
++		ret = ugg_wifi_a8211_get(ugg_wf, (struct ugg_a8211req *)data);
++		goto out;
 +	}
 +	if (cmd == SIOCSA8211) {
-+		if (data == NULL) return EINVAL;
-+		return ugg_wifi_a8211_set(ugg_wf, (struct ugg_a8211req *)data);
++		if (data == NULL) { ret = EINVAL; goto out; }
++		ret = ugg_wifi_a8211_set(ugg_wf, (struct ugg_a8211req *)data);
++		goto out;
 +	}
 +	switch (cmd) {
 +	case SIOCSIFADDR:
 +	case SIOCAIFADDR:
 +		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
-+		return 0;
++		ret = 0;
++		break;
 +	case SIOCSIFFLAGS:
 +	case SIOCADDMULTI:
 +	case SIOCDELMULTI:
-+		return 0;
++		ret = 0;
++		break;
 +	default:
-+		return EOPNOTSUPP;
++		ret = EOPNOTSUPP;
++		break;
 +	}
++out:
++	if (trace) {
++		printf("UGG WCNSS: if_ioctl exit cmd=0x%lx t=%u -> %d\n", cmd, rtype, ret);
++		santoni_log_flush_now();
++	}
++	return ret;
 +}
 +
 +static void
@@ -4252,11 +4284,16 @@ new file mode 100644
 +	};
 +	wf->scanning = true;
 +	wf->num_aps = 0;
++	printf("UGG WCNSS: scan enter -> INIT_SCAN\n");
++	santoni_log_flush_now();
 +	if (!ugg_hal_init_scan(wf)) {
 +		wf->scanning = false;
 +		printf("UGG WCNSS: INIT_SCAN failed\n");
++		santoni_log_flush_now();
 +		return;
 +	}
++	printf("UGG WCNSS: INIT_SCAN OK\n");
++	santoni_log_flush_now();
 +	for (unsigned i = 0; i < sizeof(chans); i++) {
 +		uint8_t ch = chans[i];
 +		bool pri = (ch == 1u || ch == 6u || ch == 11u ||
@@ -4265,7 +4302,15 @@ new file mode 100644
 +		unsigned dwell_ms = pri ? 111u : 81u;
 +		bool sent_burst2 = false;
 +		wf->oper_chan = ch;
++		if (i == 0u) {
++			printf("UGG WCNSS: START_SCAN ch=%u\n", ch);
++			santoni_log_flush_now();
++		}
 +		if (!ugg_hal_start_scan(wf, ch)) continue;
++		if (i == 0u) {
++			printf("UGG WCNSS: START_SCAN OK -> probe\n");
++			santoni_log_flush_now();
++		}
 +		ugg_send_probe_req(wf, ch, NULL, 0);
 +		if (dir_len > 0u && dir_ssid != NULL) {
 +			ugg_send_probe_req(wf, ch, dir_ssid, dir_len);
@@ -4282,11 +4327,22 @@ new file mode 100644
 +					ugg_send_probe_req(wf, ch, wf->conf.ssid, wf->conf.ssid_len);
 +				}
 +			}
-+			(void)ugg_dxe_poll_all(wf);
++			uint32_t pn = ugg_dxe_poll_all(wf);
++			if (i == 0u && ms == 0u) {
++				printf("UGG WCNSS: ch1 first poll=%u beacons=%llu err=%llu\n",
++				    pn, (unsigned long long)wf->cnt_beacons, (unsigned long long)wf->cnt_dxe_err);
++				santoni_log_flush_now();
++			}
 +			ugg_wcnss_sleep_ms(3);
 +		}
 +		(void)ugg_hal_end_scan(wf, ch);
++		if (i == 0u) {
++			printf("UGG WCNSS: END_SCAN ch1 done (aps=%u)\n", wf->num_aps);
++			santoni_log_flush_now();
++		}
 +	}
++	printf("UGG WCNSS: FINISH_SCAN\n");
++	santoni_log_flush_now();
 +	(void)ugg_hal_finish_scan(wf, 1u);
 +	wf->oper_chan = 1u;
 +	wf->scanning = false;
