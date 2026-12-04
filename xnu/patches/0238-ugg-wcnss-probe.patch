@@ -48,7 +48,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,5223 @@
+@@ -0,0 +1,5254 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -2421,6 +2421,14 @@ new file mode 100644
 +		if (st & UGG_DXE_CH_STAT_INT_ED)   w_wr32(wf->dxe, UGG_DXE_0_INT_ED_CLR, ch_mask);
 +	}
 +
++	{
++		static bool logged_reap;
++		if (!logged_reap) {
++			logged_reap = true;
++			printf("UGG WCNSS: first reap TX_%s st=0x%08x\n", is_low ? "L" : "H", st);
++			santoni_log_flush_now();
++		}
++	}
 +	while (*tail != head) {
 +		uint32_t pair = (*tail) % n_pairs;
 +		struct ugg_dxe_desc_slot *s_bd  = ugg_dxe_slot(wf, desc_off, pair * 2u);
@@ -2571,6 +2579,14 @@ new file mode 100644
 +	}
 +
 +	uint32_t got = 0;
++	{
++		static bool logged_rx_enter;
++		if (!logged_rx_enter && !is_low) {
++			logged_rx_enter = true;
++			printf("UGG WCNSS: first poll RX_H st=0x%08x\n", st);
++			santoni_log_flush_now();
++		}
++	}
 +	for (uint32_t iter = 0; iter < count; iter++) {
 +		uint32_t idx = (*head) % count;
 +		struct ugg_dxe_desc_slot *slot = ugg_dxe_slot(wf, desc_off, idx);
@@ -2589,6 +2605,13 @@ new file mode 100644
 +		uint32_t mlen = bd.pdu.mpdu_len;
 +		if (hoff >= sizeof(bd) && mlen >= 24u && hoff + mlen <= UGG_PKT_SIZE &&
 +		    bd.pdu.mpdu_data_off > hoff && !(bd.asf && !bd.esf)) {
++			static bool logged_rx_pkt;
++			if (!logged_rx_pkt) {
++				logged_rx_pkt = true;
++				printf("UGG WCNSS: first RX_%s pkt hoff=%u mlen=%u f0=0x%02x\n",
++				    is_low ? "L" : "H", hoff, mlen, *(const uint8_t *)(bva + hoff));
++				santoni_log_flush_now();
++			}
 +			ugg_wifi_rx_80211(wf, &bd, (const uint8_t *)(bva + hoff), mlen);
 +		}
 +
@@ -4307,18 +4330,26 @@ new file mode 100644
 +			santoni_log_flush_now();
 +		}
 +		if (!ugg_hal_start_scan(wf, ch)) continue;
++		int passive = 0;
++		(void)PE_parse_boot_argn("uggwcnss_passive", &passive, sizeof(passive));
 +		if (i == 0u) {
-+			printf("UGG WCNSS: START_SCAN OK -> probe\n");
++			printf("UGG WCNSS: START_SCAN OK passive=%d -> probe\n", passive);
 +			santoni_log_flush_now();
 +		}
-+		ugg_send_probe_req(wf, ch, NULL, 0);
-+		if (dir_len > 0u && dir_ssid != NULL) {
-+			ugg_send_probe_req(wf, ch, dir_ssid, dir_len);
-+		} else if (wf->conf.valid && wf->conf.ssid_len > 0u) {
-+			ugg_send_probe_req(wf, ch, wf->conf.ssid, wf->conf.ssid_len);
++		if (!passive) {
++			ugg_send_probe_req(wf, ch, NULL, 0);
++			if (dir_len > 0u && dir_ssid != NULL) {
++				ugg_send_probe_req(wf, ch, dir_ssid, dir_len);
++			} else if (wf->conf.valid && wf->conf.ssid_len > 0u) {
++				ugg_send_probe_req(wf, ch, wf->conf.ssid, wf->conf.ssid_len);
++			}
++		}
++		if (i == 0u) {
++			printf("UGG WCNSS: ch1 probes done -> poll\n");
++			santoni_log_flush_now();
 +		}
 +		for (unsigned ms = 0; ms < dwell_ms; ms += 3u) {
-+			if (pri && !sent_burst2 && ms >= 33u) {
++			if (!passive && pri && !sent_burst2 && ms >= 33u) {
 +				sent_burst2 = true;
 +				ugg_send_probe_req(wf, ch, NULL, 0);
 +				if (dir_len > 0u && dir_ssid != NULL) {
