@@ -6,7 +6,7 @@ static bool live(const struct sgfx_client *c)
 {return c && c->initialized && !c->failed && !c->closed;}
 static bool failed(struct sgfx_client *c) {c->failed=true;return false;}
 static inline uint32_t ht_hash(uint32_t handle)
-{return (handle*2654435761u)>>22;}
+{return (handle*2654435761u)>>21;}
 static void ht_insert(struct sgfx_client *c,uint32_t handle,unsigned slot)
 {
     uint32_t idx=ht_hash(handle)&SGFX_BO_HT_MASK;
@@ -67,15 +67,15 @@ struct sgfx_bo *sgfx_new(struct sgfx_client *c,uint32_t bytes,uint32_t flags)
 {
     if(!live(c) || !bytes || bytes>c->info[6] || (flags!=SGFX_READ && flags!=SGFX_WRITE) ||
         c->submitted!=c->completed)return NULL;
-    unsigned slot=0;while(slot<SGPU_GRAPHICS_UAPI_HANDLES && c->bo[slot].handle)slot++;
-    if(slot==SGPU_GRAPHICS_UAPI_HANDLES)return NULL;
+    unsigned slot=0;while(slot<SGFX_CLIENT_BOS && c->bo[slot].handle)slot++;
+    if(slot==SGFX_CLIENT_BOS)return NULL;
     uint64_t input[2]={bytes,flags},output[4]={};
     if(!c->transport.call(c->transport.context,SG_GFX_NEW,input,2,output,4,NULL,0))return NULL;
     uint64_t page=c->info[1],rounded=((uint64_t)bytes+page-1)&~(page-1);
     if(!output[0] || output[0]>UINT32_MAX || lookup(c,(uint32_t)output[0]) || output[3]!=output[0] ||
         output[2]!=bytes || output[1]<c->info[4]+page || output[1]>c->info[4]+c->info[5]-rounded-page ||
         (output[1]&(page-1))) {failed(c);return NULL;}
-    for(unsigned i=0;i<SGPU_GRAPHICS_UAPI_HANDLES;i++)if(c->bo[i].handle) {
+    for(unsigned i=0;i<SGFX_CLIENT_BOS;i++)if(c->bo[i].handle) {
         uint64_t old=c->bo[i].gpu_va,span=((uint64_t)c->bo[i].bytes+page-1)&~(page-1);
         if(output[1]<old+span+page && old<output[1]+rounded+page) {failed(c);return NULL;}
     }
@@ -127,7 +127,7 @@ uint32_t sgfx_submit(struct sgfx_client *c,const struct sgpu_graphics_wire_ib *i
     if(!live(c) || !ibs || !handles || !ni || ni>SGPU_GRAPHICS_UAPI_IBS || !nb ||
         nb>SGPU_GRAPHICS_UAPI_HANDLES || c->submitted==UINT32_MAX || c->submitted!=c->completed)return 0;
     if(++c->submit_gen==0u) {
-        for(unsigned i=0;i<SGPU_GRAPHICS_UAPI_HANDLES;i++)c->bo[i].submit_seen=0;
+        for(unsigned i=0;i<SGFX_CLIENT_BOS;i++)c->bo[i].submit_seen=0;
         c->submit_gen=1u;
     }
     uint32_t gen=c->submit_gen;
@@ -162,7 +162,7 @@ void sgfx_close(struct sgfx_client *c)
     /* Closing userspace aliases cannot free a potentially live GPU allocation.
      * The kernel's close contract independently waits or quarantines backing. */
     if(c->cmd_free && c->cmd_state) {c->cmd_free(c->cmd_state);c->cmd_state=NULL;c->cmd_free=NULL;}
-    for(unsigned i=0;i<SGPU_GRAPHICS_UAPI_HANDLES;i++)if(c->bo[i].cpu)
+    for(unsigned i=0;i<SGFX_CLIENT_BOS;i++)if(c->bo[i].cpu)
         c->transport.unmap(c->transport.context,c->bo[i].handle,c->bo[i].cpu);
     memset(c->bo_ht,0,sizeof(c->bo_ht));
     memset(c->mirror_pool,0,sizeof(c->mirror_pool));

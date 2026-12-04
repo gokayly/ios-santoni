@@ -48,7 +48,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,4605 @@
+@@ -0,0 +1,5160 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -76,6 +76,7 @@ new file mode 100644
 +#include <sys/uio.h>
 +#include <sys/kpi_mbuf.h>
 +#include <sys/kpi_socket.h>
++#include <sys/kern_event.h>
 +#include <sys/sockio.h>
 +#include <kern/clock.h>
 +#include <kern/kalloc.h>
@@ -83,6 +84,7 @@ new file mode 100644
 +#include <kern/sched_prim.h>
 +#include <kern/thread.h>
 +#include <net/if.h>
++#include <net/if_media.h>
 +#include <net/if_types.h>
 +#include <net/ethernet.h>
 +#include <net/if_ether.h>
@@ -104,6 +106,16 @@ new file mode 100644
 +extern void read_random(void *buffer, unsigned int numBytes);
 +extern int rtrequest(int req, struct sockaddr *dst, struct sockaddr *gateway,
 +    struct sockaddr *netmask, int flags, struct rtentry **ret_nrt);
++extern void sweet_dcache_flush(vm_offset_t addr, unsigned length);
++extern void santoni_log_flush_now(void);
++typedef void (*ugg_wifi_ioreg_cb_t)(const uint8_t mac[6]);
++static ugg_wifi_ioreg_cb_t ugg_wifi_ioreg_cb;
++void ugg_wifi_register_ioreg(ugg_wifi_ioreg_cb_t fn);
++void
++ugg_wifi_register_ioreg(ugg_wifi_ioreg_cb_t fn)
++{
++	ugg_wifi_ioreg_cb = fn;
++}
 +void ugg_wcnss_start(void);
 +static void ugg_wlan_ctrl_note_async(uint16_t mtype);
 +
@@ -2084,6 +2096,8 @@ new file mode 100644
 +	uint8_t  rates[12];
 +	uint8_t  nrates;
 +	uint32_t seen;
++	uint16_t ie_len;
++	uint8_t  ie[512];
 +};
 +
 +struct ugg_wifi_conf {
@@ -2092,6 +2106,8 @@ new file mode 100644
 +	uint8_t  ssid_len;
 +	uint8_t  psk[64];
 +	uint8_t  psk_len;
++	bool     has_pmk;
++	uint8_t  pmk[32];
 +	bool     has_bssid;
 +	uint8_t  bssid[6];
 +	bool     has_mac;
@@ -2190,8 +2206,23 @@ new file mode 100644
 +	/* BSD en0 interface + TX mbuf queue */
 +	ifnet_t    ifp;
 +	lck_mtx_t *lock;
++	lck_mtx_t *ioctl_lock;
 +	mbuf_t     txq[UGG_WIFI_TXQ_LEN];
 +	uint32_t   txq_head, txq_count;
++
++	/* IO80211 / Settings Wi-Fi userland bridge */
++	struct ugg_scan_ap cached_aps[UGG_MAX_SCAN_APS];
++	uint32_t   cached_num_aps;
++	uint32_t   scan_cursor;
++	bool       power_on;
++	bool       scanning;
++	volatile bool req_scan;
++	uint8_t    req_scan_ssid[32];
++	uint8_t    req_scan_ssid_len;
++	volatile bool req_connect;
++	struct ugg_wifi_conf req_conf;
++	volatile bool req_disassoc;
++	uint8_t    a8211_scratch[5600];
 +
 +	/* Counters */
 +	uint64_t cnt_txl, cnt_txh, cnt_rxl, cnt_rxh;
@@ -2237,8 +2268,7 @@ new file mode 100644
 +static inline void
 +ugg_dma_sync(vm_offset_t va, uint32_t len)
 +{
-+	flush_dcache(va, len, FALSE);
-+	__asm__ volatile("dsb sy" ::: "memory");
++	sweet_dcache_flush(va, len);
 +}
 +
 +static void
@@ -2994,6 +3024,11 @@ new file mode 100644
 +		ap->nrates = (sr_ie[1] <= 12u) ? sr_ie[1] : 12u;
 +		memcpy(ap->rates, sr_ie + 2, ap->nrates);
 +	}
++	uint16_t raw_ie_len = (ie_len <= (uint32_t)sizeof(ap->ie)) ? (uint16_t)ie_len : (uint16_t)sizeof(ap->ie);
++	if (raw_ie_len > 0u) {
++		memcpy(ap->ie, ies, raw_ie_len);
++	}
++	ap->ie_len = raw_ie_len;
 +	for (uint32_t o = 0; o + 2u <= ie_len; ) {
 +		uint8_t ilen = ies[o + 1u];
 +		if (o + 2u + ilen > ie_len) break;
@@ -3466,9 +3501,420 @@ new file mode 100644
 +	}
 +}
 +
-+static errno_t
-+ugg_wifi_if_ioctl(ifnet_t ifp, unsigned long cmd, void *data __unused)
++#ifndef IFM_IEEE80211
++#define IFM_IEEE80211 0x00000080
++#endif
++#ifndef IFM_AUTO
++#define IFM_AUTO      0
++#endif
++#ifndef IFM_AVALID
++#define IFM_AVALID    0x00000001
++#endif
++#ifndef IFM_ACTIVE
++#define IFM_ACTIVE    0x00000002
++#endif
++
++#define SIOCGA8211    0xc02869c9ul
++#define SIOCSA8211    0x802869c8ul
++#define UGG_SIOCGIFMEDIA 0xc02c6938ul
++
++struct ugg_a8211req {
++	char     req_if_name[16];
++	uint32_t req_type;
++	uint32_t req_val;
++	uint32_t req_len;
++	uint64_t req_data;
++};
++_Static_assert(sizeof(struct ugg_a8211req) == 40, "apple80211req");
++
++static void
++ugg_wifi_post_kev(uint32_t event_code, const void *data, uint32_t len)
 +{
++	struct kev_msg msg;
++	bzero(&msg, sizeof(msg));
++	msg.vendor_code  = 1u;
++	msg.kev_class    = 6u;
++	msg.kev_subclass = 1u;
++	msg.event_code   = event_code;
++	if (data != NULL && len > 0u) {
++		msg.dv[0].data_ptr    = __DECONST(void *, data);
++		msg.dv[0].data_length = len;
++	}
++	(void)kev_post_msg(&msg);
++}
++
++static bool
++ugg_nonzero_mac(const uint8_t m[6])
++{
++	return (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) != 0u;
++}
++
++static errno_t
++ugg_wifi_a8211_get(struct ugg_wifi_ctx *wf, struct ugg_a8211req *req)
++{
++	if (wf == NULL || wf->ioctl_lock == NULL) return ENXIO;
++	uint32_t t = req->req_type;
++	uint32_t maxl = req->req_len;
++	user_addr_t uptr = (user_addr_t)req->req_data;
++	uint8_t *buf = wf->a8211_scratch;
++
++	switch (t) {
++	case 1u: { /* SSID */
++		if (uptr == USER_ADDR_NULL || maxl < 40u) return EINVAL;
++		lck_mtx_lock(wf->ioctl_lock);
++		bzero(buf, 40u);
++		uint32_t ver = 1u, slen = (wf->state == UGG_STA_UP) ? (uint32_t)wf->ap_ssid_len : 0u;
++		memcpy(buf + 0, &ver, 4);
++		memcpy(buf + 4, &slen, 4);
++		if (slen > 0u && slen <= 32u) memcpy(buf + 8, wf->ap_ssid, slen);
++		req->req_len = 40u;
++		errno_t err = copyout(buf, uptr, 40u);
++		lck_mtx_unlock(wf->ioctl_lock);
++		return err;
++	}
++	case 2u: { /* AUTH_TYPE */
++		if (uptr == USER_ADDR_NULL || maxl < 12u) return EINVAL;
++		uint32_t d[3] = { 1u, 1u, (wf->state == UGG_STA_UP && wf->ap_is_wpa2) ? 8u : 1u };
++		req->req_len = 12u;
++		return copyout(d, uptr, 12u);
++	}
++	case 4u: { /* CHANNEL */
++		if (uptr == USER_ADDR_NULL || maxl < 12u) return EINVAL;
++		uint32_t ch = (wf->state == UGG_STA_UP && wf->ap_chan) ? (uint32_t)wf->ap_chan : (uint32_t)wf->oper_chan;
++		if (ch == 0u) ch = 1u;
++		uint32_t fl = (ch <= 14u) ? 0x0au : 0x12u;
++		if (maxl >= 16u) {
++			uint32_t d[4] = { 1u, 1u, ch, fl };
++			req->req_len = 16u;
++			return copyout(d, uptr, 16u);
++		} else {
++			uint32_t d[3] = { 1u, ch, fl };
++			req->req_len = 12u;
++			return copyout(d, uptr, 12u);
++		}
++	}
++	case 5u: case 6u: case 70u: case 190u: /* POWERSAVE, PROTMODE, WOW_ENABLED, ROAMING */
++		req->req_val = 0u;
++		return 0;
++	case 7u: /* TXPOWER */
++		req->req_val = 20u;
++		return 0;
++	case 8u: /* RATE */
++		req->req_val = 54u;
++		return 0;
++	case 9u: { /* BSSID */
++		if (uptr == USER_ADDR_NULL || maxl < 6u) return EINVAL;
++		uint8_t zero[6] = { 0 };
++		const uint8_t *mac = (wf->state == UGG_STA_UP) ? wf->ap_bssid : zero;
++		if (maxl >= 10u) {
++			uint8_t b[12]; bzero(b, sizeof(b));
++			uint32_t ver = 1u; memcpy(b, &ver, 4); memcpy(b + 4, mac, 6);
++			uint32_t cp = (maxl >= 12u) ? 12u : 10u;
++			req->req_len = cp;
++			return copyout(b, uptr, cp);
++		}
++		req->req_len = 6u;
++		return copyout(mac, uptr, 6u);
++	}
++	case 11u: { /* SCAN_RESULT */
++		if (uptr == USER_ADDR_NULL || maxl < 0x48cu) return EINVAL;
++		lck_mtx_lock(wf->ioctl_lock);
++		if (wf->scan_cursor >= wf->cached_num_aps) {
++			wf->scan_cursor = 0u;
++			lck_mtx_unlock(wf->ioctl_lock);
++			return EIO;
++		}
++		const struct ugg_scan_ap *ap = &wf->cached_aps[wf->scan_cursor++];
++		bzero(buf, 0x48cu);
++		uint32_t one = 1u;
++		uint32_t ch = ap->chan ? (uint32_t)ap->chan : 1u;
++		uint32_t cflags = (ch <= 14u) ? 0x0au : 0x12u;
++		int16_t rssi = (int16_t)ap->rssi;
++		int16_t noise = -95;
++		int16_t snr = (int16_t)(rssi - noise);
++		uint16_t nv = 1u, flags = 1u, bint = ap->bintval ? ap->bintval : 100u;
++		int32_t age = 1;
++		memcpy(buf + 0x00, &one, 4);
++		memcpy(buf + 0x04, &one, 4);
++		memcpy(buf + 0x08, &ch, 4);
++		memcpy(buf + 0x0c, &cflags, 4);
++		memcpy(buf + 0x10, &nv, 2);
++		memcpy(buf + 0x12, &noise, 2);
++		memcpy(buf + 0x14, &snr, 2);
++		memcpy(buf + 0x16, &rssi, 2);
++		memcpy(buf + 0x18, &bint, 2);
++		memcpy(buf + 0x1a, &ap->capab, 2);
++		memcpy(buf + 0x1c, ap->bssid, 6);
++		buf[0x22] = ap->nrates;
++		for (uint8_t i = 0; i < ap->nrates && i < 15u; i++) {
++			int32_t mbps = (int32_t)((ap->rates[i] & 0x7fu) / 2u);
++			memcpy(buf + 0x24u + 4u * i, &mbps, 4);
++		}
++		buf[0x60] = ap->ssid_len;
++		if (ap->ssid_len > 0u && ap->ssid_len <= 32u) memcpy(buf + 0x61, ap->ssid, ap->ssid_len);
++		memcpy(buf + 0x84, &age, 4);
++		memcpy(buf + 0x88, &flags, 2);
++		uint16_t iel = (ap->ie_len <= 1024u) ? ap->ie_len : 1024u;
++		memcpy(buf + 0x8a, &iel, 2);
++		if (iel > 0u) memcpy(buf + 0x8c, ap->ie, iel);
++		req->req_len = 0x48cu;
++		errno_t err = copyout(buf, uptr, 0x48cu);
++		lck_mtx_unlock(wf->ioctl_lock);
++		return err;
++	}
++	case 12u: { /* CARD_CAPABILITIES (13 bytes) */
++		if (uptr == USER_ADDR_NULL || maxl < 13u) return EINVAL;
++		uint8_t caps[13]; bzero(caps, sizeof(caps));
++		uint32_t ver = 1u;
++		memcpy(caps, &ver, 4);
++		caps[4] = 0xffu; caps[5] = 0xffu; caps[6] = 0x3fu;
++		req->req_len = 13u;
++		return copyout(caps, uptr, 13u);
++	}
++	case 13u: /* STATE */
++		req->req_val = (wf->state == UGG_STA_UP) ? 4u : (wf->state >= UGG_STA_AUTH) ? 2u : 0u;
++		return 0;
++	case 14u: { /* PHY_MODE */
++		req->req_val = 0x2cu;
++		if (uptr != USER_ADDR_NULL && maxl >= 12u) {
++			uint32_t d[3] = { 1u, 0x2cu, 0x08u };
++			req->req_len = 12u;
++			return copyout(d, uptr, 12u);
++		}
++		return 0;
++	}
++	case 15u: /* OP_MODE */
++		req->req_val = 1u;
++		return 0;
++	case 16u: case 17u: { /* RSSI, NOISE */
++		int32_t v = (t == 16u) ? -55 : -95;
++		req->req_val = (uint32_t)v;
++		if (uptr != USER_ADDR_NULL && maxl >= 16u) {
++			uint32_t d[4] = { 1u, 0u, 1u, (uint32_t)v };
++			req->req_len = 16u;
++			return copyout(d, uptr, 16u);
++		}
++		return 0;
++	}
++	case 19u: { /* POWER */
++		uint32_t pw = wf->power_on ? 1u : 0u;
++		req->req_val = pw;
++		if (uptr != USER_ADDR_NULL && maxl >= 16u) {
++			uint32_t d[4] = { 1u, 1u, pw, 0u };
++			req->req_len = 16u;
++			return copyout(d, uptr, 16u);
++		}
++		return 0;
++	}
++	case 21u: case 50u: case 369u: /* ASSOC_RESULT / STATUS */
++		req->req_val = 0u;
++		if (uptr != USER_ADDR_NULL && maxl >= 8u && maxl <= 512u) {
++			lck_mtx_lock(wf->ioctl_lock);
++			bzero(buf, maxl);
++			uint32_t ver = 1u; memcpy(buf, &ver, 4);
++			errno_t err = copyout(buf, uptr, maxl);
++			lck_mtx_unlock(wf->ioctl_lock);
++			return err;
++		}
++		return 0;
++	case 27u: { /* SUPPORTED_CHANNELS */
++		static const uint8_t chs[21] = {
++			1,2,3,4,5,6,7,8,9,10,11,12,13,36,40,44,48,149,153,157,161
++		};
++		uint32_t need = 8u + 21u * 12u;
++		if (uptr == USER_ADDR_NULL || maxl < 8u) return EINVAL;
++		lck_mtx_lock(wf->ioctl_lock);
++		bzero(buf, need);
++		uint32_t ver = 1u, cnt = 21u;
++		memcpy(buf, &ver, 4); memcpy(buf + 4, &cnt, 4);
++		for (uint32_t i = 0; i < cnt; i++) {
++			uint32_t c = chs[i], fl = (c <= 14u) ? 0x0au : 0x12u;
++			memcpy(buf + 8u + i * 12u + 0u, &ver, 4);
++			memcpy(buf + 8u + i * 12u + 4u, &c, 4);
++			memcpy(buf + 8u + i * 12u + 8u, &fl, 4);
++		}
++		uint32_t cp = (maxl < need) ? maxl : need;
++		req->req_len = cp;
++		errno_t err = copyout(buf, uptr, cp);
++		lck_mtx_unlock(wf->ioctl_lock);
++		return err;
++	}
++	case 43u: case 44u: case 51u: { /* DRIVER_VERSION, HARDWARE_VERSION, COUNTRY_CODE */
++		const char *s = (t == 51u) ? "US" : (t == 44u) ? "WCN3680" : "wcn3680-ugg";
++		if (uptr == USER_ADDR_NULL || maxl < 12u) return EINVAL;
++		uint32_t slen = (uint32_t)strlen(s);
++		uint32_t cp = (maxl < 128u) ? maxl : 128u;
++		lck_mtx_lock(wf->ioctl_lock);
++		bzero(buf, cp);
++		uint32_t ver = 1u; memcpy(buf, &ver, 4);
++		if (t == 51u) {
++			memcpy(buf + 4, s, slen);
++		} else {
++			memcpy(buf + 4, &slen, 4);
++			if (8u + slen <= cp) memcpy(buf + 8, s, slen);
++		}
++		errno_t err = copyout(buf, uptr, cp);
++		lck_mtx_unlock(wf->ioctl_lock);
++		return err;
++	}
++	case 103u: case 156u: { /* CURRENT_NETWORK, LINK_CHANGED_EVENT_DATA */
++		if (uptr != USER_ADDR_NULL && maxl >= 4u && maxl <= 512u) {
++			lck_mtx_lock(wf->ioctl_lock);
++			bzero(buf, maxl);
++			uint32_t ver = 1u; memcpy(buf, &ver, 4);
++			errno_t err = copyout(buf, uptr, maxl);
++			lck_mtx_unlock(wf->ioctl_lock);
++			return err;
++		}
++		return 0;
++	}
++	case 359u: { /* HW_ADDR */
++		if (uptr == USER_ADDR_NULL || maxl < 6u) return EINVAL;
++		if (maxl >= 10u) {
++			uint8_t b[12]; bzero(b, sizeof(b));
++			uint32_t ver = 1u; memcpy(b, &ver, 4); memcpy(b + 4, wf->self_mac, 6);
++			req->req_len = (maxl >= 12u) ? 12u : 10u;
++			return copyout(b, uptr, req->req_len);
++		}
++		req->req_len = 6u;
++		return copyout(wf->self_mac, uptr, 6u);
++	}
++	default:
++		return EOPNOTSUPP;
++	}
++}
++
++static errno_t
++ugg_wifi_a8211_set(struct ugg_wifi_ctx *wf, struct ugg_a8211req *req)
++{
++	if (wf == NULL || wf->ioctl_lock == NULL) return ENXIO;
++	uint32_t t = req->req_type;
++	uint32_t rlen = req->req_len;
++	user_addr_t uptr = (user_addr_t)req->req_data;
++	uint8_t *buf = wf->a8211_scratch;
++
++	switch (t) {
++	case 10u: case 86u: { /* SCAN_REQ, SCAN_REQ_MULTIPLE */
++		lck_mtx_lock(wf->ioctl_lock);
++		wf->req_scan_ssid_len = 0u;
++		if (uptr != USER_ADDR_NULL && rlen >= 0x34u && rlen <= sizeof(wf->a8211_scratch)) {
++			if (copyin(uptr, buf, rlen) == 0 && t == 10u) {
++				uint32_t slen = 0;
++				memcpy(&slen, buf + 0x10, 4);
++				if (slen > 0u && slen <= 32u) {
++					wf->req_scan_ssid_len = (uint8_t)slen;
++					memcpy(wf->req_scan_ssid, buf + 0x14, slen);
++				} else if (rlen >= 0x1350u) {
++					uint32_t scnt = 0, l0 = 0;
++					memcpy(&scnt, buf + 0x1314, 4);
++					memcpy(&l0, buf + 0x131c, 4);
++					if (scnt > 0u && l0 > 0u && l0 <= 32u) {
++						wf->req_scan_ssid_len = (uint8_t)l0;
++						memcpy(wf->req_scan_ssid, buf + 0x1320, l0);
++					}
++				}
++			}
++		}
++		wf->scan_cursor = 0u;
++		wf->req_scan = true;
++		lck_mtx_unlock(wf->ioctl_lock);
++		return 0;
++	}
++	case 19u: { /* POWER */
++		uint32_t pw = req->req_val;
++		if (uptr != USER_ADDR_NULL && rlen >= 12u && rlen <= 64u) {
++			lck_mtx_lock(wf->ioctl_lock);
++			if (copyin(uptr, buf, rlen) == 0) memcpy(&pw, buf + 8, 4);
++			lck_mtx_unlock(wf->ioctl_lock);
++		}
++		wf->power_on = (pw != 0u);
++		ugg_wifi_post_kev(1u, NULL, 0u);
++		return 0;
++	}
++	case 20u: { /* ASSOCIATE (592 B = 0x250) */
++		if (uptr == USER_ADDR_NULL || rlen < 0x38u || rlen > sizeof(wf->a8211_scratch)) return EINVAL;
++		lck_mtx_lock(wf->ioctl_lock);
++		errno_t err = copyin(uptr, buf, rlen);
++		if (err == 0) {
++			struct ugg_wifi_conf nc;
++			bzero(&nc, sizeof(nc));
++			uint32_t slen = 0; memcpy(&slen, buf + 0x0c, 4);
++			if (slen == 0u || slen > 32u) {
++				lck_mtx_unlock(wf->ioctl_lock);
++				return EINVAL;
++			}
++			nc.valid = true;
++			nc.ssid_len = (uint8_t)slen;
++			memcpy(nc.ssid, buf + 0x10, slen);
++			if (ugg_nonzero_mac(buf + 0x30)) {
++				nc.has_bssid = true;
++				memcpy(nc.bssid, buf + 0x30, 6);
++			}
++			if (rlen >= 0x1f8u) {
++				uint32_t pmk_len = 0; memcpy(&pmk_len, buf + 0x1d4, 4);
++				if (pmk_len == 32u) {
++					nc.has_pmk = true;
++					memcpy(nc.pmk, buf + 0x1d8, 32);
++				}
++			}
++			if (!nc.has_pmk && rlen >= 0x88u) {
++				uint32_t klen = 0; memcpy(&klen, buf + 0x3c, 4);
++				if (klen >= 8u && klen <= 63u) {
++					nc.psk_len = (uint8_t)klen;
++					memcpy(nc.psk, buf + 0x48, klen);
++				}
++			}
++			wf->req_conf = nc;
++			wf->req_connect = true;
++			printf("UGG WCNSS: SIOCSA8211 ASSOC queued ssid='%.*s' psk_len=%u pmk=%u\n",
++			    (int)nc.ssid_len, (const char *)nc.ssid, nc.psk_len, nc.has_pmk ? 1u : 0u);
++		}
++		lck_mtx_unlock(wf->ioctl_lock);
++		return err;
++	}
++	case 22u: /* DISASSOCIATE */
++		wf->req_disassoc = true;
++		return 0;
++	case 90u: /* SCANCACHE_CLEAR */
++		lck_mtx_lock(wf->ioctl_lock);
++		wf->scan_cursor = 0u;
++		lck_mtx_unlock(wf->ioctl_lock);
++		return 0;
++	case 382u: { /* ABORT_SCAN */
++		uint32_t st = 0u;
++		wf->req_scan = false;
++		ugg_wifi_post_kev(10u, &st, sizeof(st));
++		return 0;
++	}
++	case 1u: case 2u: case 3u: case 4u: case 5u: case 51u:
++	case 69u: case 70u: case 85u: case 190u: case 216u: case 238u: case 383u:
++		return 0;
++	default:
++		return 0;
++	}
++}
++
++static errno_t
++ugg_wifi_if_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
++{
++	if (cmd == SIOCGIFMEDIA || cmd == UGG_SIOCGIFMEDIA) {
++		if (data == NULL) return EINVAL;
++		struct ifmediareq *ifmr = (struct ifmediareq *)data;
++		ifmr->ifm_current = IFM_IEEE80211 | IFM_AUTO;
++		ifmr->ifm_active  = IFM_IEEE80211 | IFM_AUTO;
++		ifmr->ifm_mask    = 0;
++		ifmr->ifm_status  = IFM_AVALID | ((ugg_wf != NULL && ugg_wf->state == UGG_STA_UP) ? IFM_ACTIVE : 0);
++		if (ifmr->ifm_count == 0) ifmr->ifm_count = 1;
++		return 0;
++	}
++	if (cmd == SIOCGA8211) {
++		if (data == NULL) return EINVAL;
++		return ugg_wifi_a8211_get(ugg_wf, (struct ugg_a8211req *)data);
++	}
++	if (cmd == SIOCSA8211) {
++		if (data == NULL) return EINVAL;
++		return ugg_wifi_a8211_set(ugg_wf, (struct ugg_a8211req *)data);
++	}
 +	switch (cmd) {
 +	case SIOCSIFADDR:
 +	case SIOCAIFADDR:
@@ -3494,6 +3940,8 @@ new file mode 100644
 +	if (wf->ifp != NULL) return;
 +	lck_grp_t *grp = lck_grp_alloc_init("ugg_wcnss", LCK_GRP_ATTR_NULL);
 +	wf->lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
++	wf->ioctl_lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
++	wf->power_on = true;
 +
 +	struct ifnet_init_eparams init;
 +	bzero(&init, sizeof(init));
@@ -3533,8 +3981,11 @@ new file mode 100644
 +		return;
 +	}
 +	ifnet_set_lladdr(wf->ifp, wf->self_mac, ETHER_ADDR_LEN);
-+	ifnet_set_flags(wf->ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
++	ifnet_set_flags(wf->ifp, IFF_UP | ((wf->state == UGG_STA_UP) ? IFF_RUNNING : 0), IFF_UP | IFF_RUNNING);
 +	(void)proto_plumb(PF_INET, wf->ifp);
++	if (ugg_wifi_ioreg_cb != NULL) {
++		ugg_wifi_ioreg_cb(wf->self_mac);
++	}
 +	printf("UGG WCNSS: attached BSD interface en0 (%02x:%02x:%02x:%02x:%02x:%02x)\n",
 +	    wf->self_mac[0], wf->self_mac[1], wf->self_mac[2],
 +	    wf->self_mac[3], wf->self_mac[4], wf->self_mac[5]);
@@ -3558,22 +4009,29 @@ new file mode 100644
 +}
 +
 +static void
++ugg_write_vnode_text(vfs_context_t ctx, const char *path, const char *buf, int len)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_open(path, O_CREAT | FWRITE | O_TRUNC, 0644, 0, &vp, ctx) == 0) {
++		int resid = 0;
++		(void)vn_rdwr(UIO_WRITE, vp, __DECONST(char *, buf), len, 0, UIO_SYSSPACE, 0,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		(void)vnode_close(vp, FWRITE, ctx);
++	}
++}
++
++static void
 +ugg_write_resolv_conf(uint32_t dns_hbo)
 +{
 +	if (dns_hbo == 0u || rootvnode == NULLVP) return;
 +	vfs_context_t ctx = vfs_context_create(NULL);
 +	if (ctx == NULL) return;
-+	vnode_t vp = NULLVP;
-+	if (vnode_open("/private/var/run/resolv.conf", O_CREAT | FWRITE | O_TRUNC, 0644, 0, &vp, ctx) == 0) {
-+		char line[48];
-+		int n = snprintf(line, sizeof(line), "nameserver %u.%u.%u.%u\n",
-+		    (dns_hbo>>24)&255, (dns_hbo>>16)&255, (dns_hbo>>8)&255, dns_hbo&255);
-+		if (n > 0 && (size_t)n < sizeof(line)) {
-+			int resid = 0;
-+			(void)vn_rdwr(UIO_WRITE, vp, line, n, 0, UIO_SYSSPACE, 0,
-+			    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
-+		}
-+		(void)vnode_close(vp, FWRITE, ctx);
++	char line[48];
++	int n = snprintf(line, sizeof(line), "nameserver %u.%u.%u.%u\n",
++	    (dns_hbo>>24)&255, (dns_hbo>>16)&255, (dns_hbo>>8)&255, dns_hbo&255);
++	if (n > 0 && (size_t)n < sizeof(line)) {
++		ugg_write_vnode_text(ctx, "/private/var/run/resolv.conf", line, n);
++		ugg_write_vnode_text(ctx, "/private/etc/resolv.conf", line, n);
 +	}
 +	vfs_context_rele(ctx);
 +}
@@ -3781,14 +4239,16 @@ new file mode 100644
 +}
 +
 +static void
-+ugg_wifi_do_scan(struct ugg_wifi_ctx *wf)
++ugg_wifi_do_scan(struct ugg_wifi_ctx *wf, const uint8_t *dir_ssid, uint8_t dir_len)
 +{
 +	static const uint8_t chans[] = {
 +		1, 6, 11, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13,
 +		36, 40, 44, 48, 149, 153, 157, 161
 +	};
++	wf->scanning = true;
 +	wf->num_aps = 0;
 +	if (!ugg_hal_init_scan(wf)) {
++		wf->scanning = false;
 +		printf("UGG WCNSS: INIT_SCAN failed\n");
 +		return;
 +	}
@@ -3802,14 +4262,18 @@ new file mode 100644
 +		wf->oper_chan = ch;
 +		if (!ugg_hal_start_scan(wf, ch)) continue;
 +		ugg_send_probe_req(wf, ch, NULL, 0);
-+		if (wf->conf.valid && wf->conf.ssid_len > 0u) {
++		if (dir_len > 0u && dir_ssid != NULL) {
++			ugg_send_probe_req(wf, ch, dir_ssid, dir_len);
++		} else if (wf->conf.valid && wf->conf.ssid_len > 0u) {
 +			ugg_send_probe_req(wf, ch, wf->conf.ssid, wf->conf.ssid_len);
 +		}
 +		for (unsigned ms = 0; ms < dwell_ms; ms += 3u) {
 +			if (pri && !sent_burst2 && ms >= 33u) {
 +				sent_burst2 = true;
 +				ugg_send_probe_req(wf, ch, NULL, 0);
-+				if (wf->conf.valid && wf->conf.ssid_len > 0u) {
++				if (dir_len > 0u && dir_ssid != NULL) {
++					ugg_send_probe_req(wf, ch, dir_ssid, dir_len);
++				} else if (wf->conf.valid && wf->conf.ssid_len > 0u) {
 +					ugg_send_probe_req(wf, ch, wf->conf.ssid, wf->conf.ssid_len);
 +				}
 +			}
@@ -3820,6 +4284,18 @@ new file mode 100644
 +	}
 +	(void)ugg_hal_finish_scan(wf, 1u);
 +	wf->oper_chan = 1u;
++	wf->scanning = false;
++
++	if (wf->ioctl_lock != NULL) lck_mtx_lock(wf->ioctl_lock);
++	wf->cached_num_aps = wf->num_aps;
++	if (wf->num_aps > 0u) {
++		memcpy(wf->cached_aps, wf->aps, wf->num_aps * sizeof(wf->aps[0]));
++	}
++	wf->scan_cursor = 0u;
++	if (wf->ioctl_lock != NULL) lck_mtx_unlock(wf->ioctl_lock);
++
++	uint32_t kev_st = 0u;
++	ugg_wifi_post_kev(10u, &kev_st, sizeof(kev_st)); /* SCAN_DONE */
 +
 +	printf("UGG WCNSS: SCAN complete: %u APs found (beacons=%llu rxh=%llu rxl=%llu txh=%llu err=%llu)\n",
 +	    wf->num_aps, (unsigned long long)wf->cnt_beacons,
@@ -3889,18 +4365,46 @@ new file mode 100644
 +	(void)ugg_dxe_tx_80211(wf, f, (uint32_t)(p - f), false, false);
 +}
 +
++static void
++ugg_wifi_disconnect(struct ugg_wifi_ctx *wf)
++{
++	if (wf->state != UGG_STA_IDLE) {
++		ugg_hal_delete_bss(wf);
++		(void)ugg_hal_set_link_st(wf, wf->ap_bssid, UGG_HAL_LINK_IDLE);
++	}
++	wf->state = UGG_STA_IDLE;
++	wf->data_encrypted = false;
++	wf->ip_configured = false;
++	wf->dhcp_state = 0;
++	wf->dhcp_ticks = 0;
++	if (wf->ifp != NULL) {
++		ifnet_set_flags(wf->ifp, 0, IFF_RUNNING);
++	}
++	uint8_t ld[32]; bzero(ld, sizeof(ld));
++	ugg_wifi_post_kev(2u, NULL, 0u);
++	ugg_wifi_post_kev(3u, NULL, 0u);
++	ugg_wifi_post_kev(4u, ld, sizeof(ld));
++}
++
 +static bool
 +ugg_wifi_connect(struct ugg_wifi_ctx *wf)
 +{
 +	if (!wf->conf.valid) return false;
++	if (wf->state != UGG_STA_IDLE) {
++		ugg_wifi_disconnect(wf);
++	}
 +	int best = -1;
-+	for (uint32_t i = 0; i < wf->num_aps; i++) {
-+		if (wf->conf.has_bssid) {
-+			if (memcmp(wf->aps[i].bssid, wf->conf.bssid, 6) == 0) { best = (int)i; break; }
-+		} else if (wf->aps[i].ssid_len == wf->conf.ssid_len &&
-+		    memcmp(wf->aps[i].ssid, wf->conf.ssid, wf->conf.ssid_len) == 0) {
-+			if (best < 0 || wf->aps[i].rssi > wf->aps[best].rssi) best = (int)i;
++	for (unsigned pass = 0; pass < 2u; pass++) {
++		for (uint32_t i = 0; i < wf->num_aps; i++) {
++			if (wf->conf.has_bssid) {
++				if (memcmp(wf->aps[i].bssid, wf->conf.bssid, 6) == 0) { best = (int)i; break; }
++			} else if (wf->aps[i].ssid_len == wf->conf.ssid_len &&
++			    memcmp(wf->aps[i].ssid, wf->conf.ssid, wf->conf.ssid_len) == 0) {
++				if (best < 0 || wf->aps[i].rssi > wf->aps[best].rssi) best = (int)i;
++			}
 +		}
++		if (best >= 0 || pass > 0u) break;
++		ugg_wifi_do_scan(wf, wf->conf.ssid, wf->conf.ssid_len);
 +	}
 +	if (best < 0) {
 +		printf("UGG WCNSS: target SSID '%.*s' not found in scan\n",
@@ -3918,7 +4422,7 @@ new file mode 100644
 +	wf->ap_is_wpa2      = ap->is_wpa2;
 +	wf->ap_group_cipher = (ap->group_cipher == 2u) ? 2u : 4u;
 +
-+	if (wf->ap_is_wpa2 && (wf->conf.psk_len < 8u || wf->conf.psk_len > 63u)) {
++	if (wf->ap_is_wpa2 && !wf->conf.has_pmk && (wf->conf.psk_len < 8u || wf->conf.psk_len > 63u)) {
 +		printf("UGG WCNSS: target AP requires WPA2 PSK (8..63 chars), got len=%u\n", wf->conf.psk_len);
 +		return false;
 +	}
@@ -3940,7 +4444,11 @@ new file mode 100644
 +	    wf->ap_chan, (int)ap->rssi, wf->ap_is_wpa2 ? "WPA2-PSK" : "OPEN");
 +
 +	if (wf->ap_is_wpa2) {
-+		ugg_pbkdf2_pmk(wf->conf.psk, wf->conf.psk_len, wf->ap_ssid, wf->ap_ssid_len, wf->pmk);
++		if (wf->conf.has_pmk) {
++			memcpy(wf->pmk, wf->conf.pmk, 32);
++		} else {
++			ugg_pbkdf2_pmk(wf->conf.psk, wf->conf.psk_len, wf->ap_ssid, wf->ap_ssid_len, wf->pmk);
++		}
 +	}
 +
 +	wf->bss_index      = 0xffu;
@@ -4040,6 +4548,11 @@ new file mode 100644
 +	} else {
 +		ifnet_set_flags(wf->ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
 +	}
++	uint8_t kev_ld[32]; bzero(kev_ld, sizeof(kev_ld));
++	ugg_wifi_post_kev(2u, wf->ap_ssid, wf->ap_ssid_len);
++	ugg_wifi_post_kev(3u, wf->ap_bssid, 6u);
++	ugg_wifi_post_kev(4u, kev_ld, sizeof(kev_ld));
++	santoni_log_flush_now();
 +
 +	if (wf->conf.has_ip) {
 +		(void)ugg_wifi_apply_ipv4(wf, wf->conf.ip_hbo, wf->conf.mask_hbo, wf->conf.gw_hbo,
@@ -4083,33 +4596,56 @@ new file mode 100644
 +	if (!ugg_hal_add_sta_self(wf)) {
 +		return;
 +	}
++	ugg_wifi_create_en0(wf);
++	santoni_log_flush_now();
 +
-+	ugg_wifi_do_scan(wf);
++	ugg_wifi_do_scan(wf, NULL, 0);
++	santoni_log_flush_now();
 +	if (wf->conf.valid) {
 +		(void)ugg_wifi_connect(wf);
 +	} else {
-+		printf("UGG WCNSS: no /var/mobile/wifi.conf yet (scan-only mode; will auto-connect when created)\n");
++		printf("UGG WCNSS: en0 ready (awaiting Settings Wi-Fi or /var/mobile/wifi.conf)\n");
 +	}
++	santoni_log_flush_now();
 +
 +	/* Steady-state 1 ms data/control poll loop */
 +	uint32_t ticks = 0;
 +	for (;;) {
 +		(void)ugg_dxe_poll_all(wf);
 +		ugg_wlan_ctrl_poll_async(wf);
++
++		/* Service userland IO80211 requests queued from SIOCSA8211 */
++		if (wf->req_disassoc) {
++			wf->req_disassoc = false;
++			ugg_wifi_disconnect(wf);
++			santoni_log_flush_now();
++		}
++		if (wf->req_scan) {
++			uint8_t sbuf[32], slen = 0;
++			lck_mtx_lock(wf->ioctl_lock);
++			wf->req_scan = false;
++			slen = wf->req_scan_ssid_len;
++			if (slen > 0u && slen <= 32u) memcpy(sbuf, wf->req_scan_ssid, slen);
++			lck_mtx_unlock(wf->ioctl_lock);
++			ugg_wifi_do_scan(wf, slen ? sbuf : NULL, slen);
++			santoni_log_flush_now();
++		}
++		if (wf->req_connect) {
++			lck_mtx_lock(wf->ioctl_lock);
++			wf->req_connect = false;
++			wf->conf = wf->req_conf;
++			lck_mtx_unlock(wf->ioctl_lock);
++			(void)ugg_wifi_connect(wf);
++			santoni_log_flush_now();
++		}
++
 +		if (wf->state == UGG_STA_UP) {
 +			ugg_wifi_drain_txq(wf);
 +			if (wf->link_lost) {
 +				wf->link_lost = false;
-+				if (wf->ifp != NULL) {
-+					ifnet_set_flags(wf->ifp, 0, IFF_RUNNING);
-+				}
-+				ugg_hal_delete_bss(wf);
-+				(void)ugg_hal_set_link_st(wf, wf->ap_bssid, UGG_HAL_LINK_IDLE);
-+				wf->state = UGG_STA_IDLE;
-+				wf->data_encrypted = false;
-+				wf->ip_configured = false;
++				ugg_wifi_disconnect(wf);
 +				printf("UGG WCNSS: link lost, re-scanning...\n");
-+				ugg_wifi_do_scan(wf);
++				ugg_wifi_do_scan(wf, NULL, 0);
 +				(void)ugg_wifi_connect(wf);
 +			} else if (!wf->ip_configured) {
 +				wf->dhcp_ticks++;
@@ -4140,7 +4676,7 @@ new file mode 100644
 +			}
 +		} else if ((ticks % 15000u) == 14999u) {
 +			if (ugg_load_wifi_conf(wf)) {
-+				ugg_wifi_do_scan(wf);
++				ugg_wifi_do_scan(wf, NULL, 0);
 +				(void)ugg_wifi_connect(wf);
 +			}
 +		}
@@ -4340,15 +4876,30 @@ new file mode 100644
 +		if (ugg_read_file_buf(nv_path, nv, 65536u, &nv_len) != 0) nv_len = 0;
 +	}
 +	struct ugg_smd_chan ctrl_ch, wlan_ch;
-+	if (!ugg_smd_open_chan(&ctrl_ch, "WCNSS_CTRL", ctrl_info, ctrl_fifo, ctrl_fsz, ctrl_word, UGG_WCNSS_IPC_BIT)) {
-+		printf("UGG WCNSS: failed to open WCNSS_CTRL\n");
-+	} else if (!ugg_wcnss_ctrl_setup(&ctrl_ch, nv, nv_len)) {
-+		printf("UGG WCNSS: ugg_wcnss_ctrl_setup failed\n");
++	santoni_log_flush_now();
++	bool ctrl_ok = false;
++	for (unsigned retry = 0; retry < 3u; retry++) {
++		if (!ugg_smd_open_chan(&ctrl_ch, "WCNSS_CTRL", ctrl_info, ctrl_fifo, ctrl_fsz, ctrl_word, UGG_WCNSS_IPC_BIT)) {
++			printf("UGG WCNSS: WCNSS_CTRL open attempt %u failed\n", retry + 1u);
++		} else {
++			santoni_log_flush_now();
++			if (ugg_wcnss_ctrl_setup(&ctrl_ch, nv, nv_len)) {
++				ctrl_ok = true;
++				break;
++			}
++			printf("UGG WCNSS: WCNSS_CTRL setup attempt %u failed\n", retry + 1u);
++		}
++		santoni_log_flush_now();
++		ugg_wcnss_sleep_ms(500);
++	}
++	if (!ctrl_ok) {
++		printf("UGG WCNSS: ugg_wcnss_ctrl_setup failed after retries\n");
 +	} else if (!ugg_smd_open_chan(&wlan_ch, "WLAN_CTRL", wlan_info, wlan_fifo, wlan_fsz, wlan_word, UGG_WCNSS_IPC_BIT)) {
 +		printf("UGG WCNSS: failed to open WLAN_CTRL\n");
 +	} else if (!ugg_wlan_ctrl_start(&wlan_ch, nv, nv_len)) {
 +		printf("UGG WCNSS: ugg_wlan_ctrl_start failed\n");
 +	} else {
++		santoni_log_flush_now();
 +		if (nv != NULL) { kfree_data(nv, 65536u); nv = NULL; }
 +		if (ugg_wcnss_mode >= 5) {
 +			ugg_wifi_run_stage45(&wlan_ch);
@@ -4420,7 +4971,7 @@ new file mode 100644
 +	printf("UGG WCNSS: loaded %s (%u B, phnum=%u, pa=0x%llx)\n",
 +	    mdt_path, mdt_len, eh->e_phnum, (unsigned long long)mdt_pa);
 +
-+	flush_dcache(mdt_va, UGG_MDT_BUF_SIZE, FALSE);
++	sweet_dcache_flush(mdt_va, UGG_MDT_BUF_SIZE);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +
 +	/* Step 0: Vote ON GCC Crypto Engine (CE1) clocks required by TZ PAS_INIT_IMAGE */
@@ -4572,27 +5123,31 @@ new file mode 100644
 +	/* Step 3b: Power ON WCN3680 Iris RF chip (5-wire TLMM + RPM-SMD rails & rf_clk2)
 +	 * BEFORE releasing Pronto ARM9 from reset! */
 +	ugg_wcnss_power_iris();
-+	ugg_wcnss_sleep_ms(200);
++	ugg_wcnss_sleep_ms(1000);
++	santoni_log_flush_now();
 +
 +	/* Step 4: PAS_AUTH_AND_RESET(id=6) */
 +	rc = ugg_scm_call_retry(use64, UGG_SCM_PAS_AUTH_RESET,
 +	    UGG_SCM_ARGS1(0), UGG_PAS_ID_WCNSS, 0, 0, &r1);
 +	printf("UGG WCNSS: PAS_AUTH_AND_RESET(id=6) rc=%d r1=0x%llx\n",
 +	    rc, (unsigned long long)r1);
++	santoni_log_flush_now();
 +	if (rc != 0) {
 +		return;
 +	}
 +
-+	/* Step 5: Wait 1s for Pronto ARM9 boot and inspect PMU + SMEM/SMD */
-+	ugg_wcnss_sleep_ms(1000);
++	/* Step 5: Wait 2.5s for Pronto ARM9 boot and inspect PMU + SMEM/SMD */
++	ugg_wcnss_sleep_ms(2500);
 +	vm_offset_t p = ml_io_map(UGG_PRONTO_PA, UGG_PRONTO_SIZE);
 +	if (p != 0) {
 +		printf("UGG WCNSS: Pronto post-boot +0x00=0x%08x +0x04=0x%08x +0x08=0x%08x +0x0c=0x%08x\n",
 +		    *(volatile uint32_t *)(p + 0x00), *(volatile uint32_t *)(p + 0x04),
 +		    *(volatile uint32_t *)(p + 0x08), *(volatile uint32_t *)(p + 0x0c));
 +	}
++	santoni_log_flush_now();
 +	ugg_scan_smem_smd();
 +	printf("UGG WCNSS: Stage-2/3 PAS + Iris + HAL boot complete\n");
++	santoni_log_flush_now();
 +}
 +
 +static void

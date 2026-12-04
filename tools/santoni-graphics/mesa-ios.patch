@@ -94,8 +94,8 @@ index a656267..c2feada 100644
 +   cache->cached_bytes = 0;
 +   cache->cached_count = 0;
 +   /* Tuned for Santoni/ugg 120 MiB wide GPU BO pool + 512 handle table. */
-+   cache->cache_limit = (coarse ? 4u : 10u) * 1024u * 1024u;
-+   cache->count_limit = coarse ? 24u : 64u;
++   cache->cache_limit = (coarse ? 4u : 8u) * 1024u * 1024u;
++   cache->count_limit = coarse ? 16u : 48u;
     simple_mtx_init(&cache->lock, mtx_plain);
  
     /* OK, so power of two buckets was too wasteful of memory.

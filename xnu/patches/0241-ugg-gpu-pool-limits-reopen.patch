@@ -358,7 +358,7 @@ index b9e7d79..b9fa247 100644
  }
 -static struct sgpu_graphics_bo *CLIENT_FN sgpu_graphics_lookup(struct sgpu_graphics *c, uint32_t handle)
 +static inline uint32_t sgpu_graphics_ht_hash(uint32_t handle)
-+{return (handle*2654435761u)>>21;}
++{return (handle*2654435761u)>>20;}
 +static void CLIENT_FN sgpu_graphics_ht_insert(struct sgpu_graphics *c, uint32_t handle, unsigned slot)
 +{
 +    uint32_t idx=sgpu_graphics_ht_hash(handle)&SGPU_GRAPHICS_HT_MASK;
@@ -797,9 +797,9 @@ index 323cdb2..249c32f 100644
   * These are not A530 limits or hardware throughput measurements. */
 -#define SGPU_GRAPHICS_BOS 64u
 -#define SGPU_GRAPHICS_IBS 8u
-+#define SGPU_GRAPHICS_BOS 672u
++#define SGPU_GRAPHICS_BOS 1024u
 +#define SGPU_GRAPHICS_IBS 160u
-+#define SGPU_GRAPHICS_HT_SIZE 2048u
++#define SGPU_GRAPHICS_HT_SIZE 4096u
 +#define SGPU_GRAPHICS_HT_MASK (SGPU_GRAPHICS_HT_SIZE-1u)
  #define SGPU_GRAPHICS_IB_BYTES (16u*SGPU_PAGE)
  #define SGPU_GRAPHICS_PAGES SGPU_RENDER_LIVE_PAGES
@@ -809,13 +809,14 @@ index 323cdb2..249c32f 100644
   * 512-entry L3/2MiB L2 layout. Not a physical/TZ/DTS allocation. Retain
   * the tested8MiB render aperture and all SGPU_RENDER_* limits unchanged. */
 -#define SGPU_GRAPHICS_WIDE_BYTES (32u*1024u*1024u)
-+#define SGPU_GRAPHICS_WIDE_BYTES (128u*1024u*1024u)
- #define SGPU_GRAPHICS_WIDE_VA ((SGPU_RENDER_VA+SGPU_RENDER_MAX_PAGES*SGPU_PAGE+SGPU_GRAPHICS_WIDE_BYTES-1)&~(SGPU_GRAPHICS_WIDE_BYTES-1))
+-#define SGPU_GRAPHICS_WIDE_VA ((SGPU_RENDER_VA+SGPU_RENDER_MAX_PAGES*SGPU_PAGE+SGPU_GRAPHICS_WIDE_BYTES-1)&~(SGPU_GRAPHICS_WIDE_BYTES-1))
++#define SGPU_GRAPHICS_WIDE_BYTES (256u*1024u*1024u)
++#define SGPU_GRAPHICS_WIDE_VA 0x08000000u
  #define SGPU_GRAPHICS_WIDE_PAGES (SGPU_GRAPHICS_WIDE_BYTES/SGPU_PAGE)
 -#define SGPU_GRAPHICS_PRIVATE_PAGES (SGPU_GRAPHICS_IBS*SGPU_GRAPHICS_IB_BYTES/SGPU_PAGE)
 -#define SGPU_GRAPHICS_WIDE_PUBLIC_PAGES (24u*1024u*1024u/SGPU_PAGE)
 +#define SGPU_GRAPHICS_PRIVATE_PAGES 1024u
-+#define SGPU_GRAPHICS_WIDE_PUBLIC_PAGES (120u*1024u*1024u/SGPU_PAGE)
++#define SGPU_GRAPHICS_WIDE_PUBLIC_PAGES (192u*1024u*1024u/SGPU_PAGE)
  #define SGPU_GRAPHICS_MAX_PAGES (SGPU_GRAPHICS_WIDE_PUBLIC_PAGES+SGPU_GRAPHICS_PRIVATE_PAGES)
 -#define SGPU_GRAPHICS_WIDE_BO_BYTES (8u*1024u*1024u)
 +#define SGPU_GRAPHICS_WIDE_BO_BYTES (16u*1024u*1024u)
@@ -1215,7 +1216,11 @@ index 6d11f93..d305970 100644
          return sgpu_raster_fail(c,RASTER_CONFIG,0xe280,VALUE(c,VPC_CNTL_0),VALUE(c,VPC_PACK));
      uint64_t vpc_written[2]={0};
      uint32_t vpc_max_end=0;
-@@ -372,6 +382,22 @@ static bool SGPU_RASTER_FN sgpu_raster_config_ready(struct sgpu_raster_context *
+@@ -370,8 +380,24 @@ static bool SGPU_RASTER_FN sgpu_raster_config_ready(struct sgpu_raster_context *
+-    if(vc_tex>16u || fc_tex>16u || (c->stage[0].load.texture_mask&~((1u<<vc_tex)-1u)) ||
+-        (c->stage[1].load.texture_mask&~((1u<<fc_tex)-1u)))
++    if(vc_tex>16u || fc_tex>16u || (vc_tex && (c->stage[0].load.texture_mask&~((1u<<vc_tex)-1u))) ||
++        (fc_tex && (c->stage[1].load.texture_mask&~((1u<<fc_tex)-1u))))
          return sgpu_raster_fail(c,RASTER_DESCRIPTOR,0xe750,fc_tex,c->stage[1].load.texture_mask);
      return true;
  }

@@ -118,7 +118,7 @@ int sgfx_msm_command(struct sgfx_client *c,unsigned long index,void *data,size_t
         uint32_t handles[SGPU_GRAPHICS_UAPI_HANDLES];struct sgfx_bo *sub_bos[SGPU_GRAPHICS_UAPI_HANDLES];
         struct sgpu_graphics_wire_ib roots[SGPU_GRAPHICS_UAPI_IBS];unsigned nr=0;
         if(++c->msm_gen==0u) {
-            for(unsigned i=0;i<SGPU_GRAPHICS_UAPI_HANDLES;i++)c->bo[i].msm_seen=0;
+            for(unsigned i=0;i<SGFX_CLIENT_BOS;i++)c->bo[i].msm_seen=0;
             c->msm_gen=1u;
         }
         uint32_t gen=c->msm_gen;

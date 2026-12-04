@@ -285,7 +285,7 @@ uint32_t sgfx_submit_commands(struct sgfx_client *c,const struct sgpu_graphics_w
         c->cmd_state=w;c->cmd_free=command_walk_free;
     }
     if(++c->cmd_gen==0u) {
-        for(unsigned i=0;i<SGPU_GRAPHICS_UAPI_HANDLES;i++) {c->bo[i].cmd_seen=0;c->bo[i].copy_gen=0;}
+        for(unsigned i=0;i<SGFX_CLIENT_BOS;i++) {c->bo[i].cmd_seen=0;c->bo[i].copy_gen=0;}
         c->cmd_gen=1u;
     }
     uint32_t gen=c->cmd_gen;

@@ -7,7 +7,8 @@
 #include "santoni_gpu_graphics_uapi.h"
 #define SGFX_READ 1u
 #define SGFX_WRITE 2u
-#define SGFX_BO_HT_SIZE 1024u
+#define SGFX_CLIENT_BOS 1024u
+#define SGFX_BO_HT_SIZE 2048u
 #define SGFX_BO_HT_MASK (SGFX_BO_HT_SIZE-1u)
 struct sgfx_transport {
     void *context;
@@ -25,7 +26,7 @@ struct sgfx_bo {
 struct sgfx_client {
     struct sgfx_transport transport;
     uint64_t info[10];
-    struct sgfx_bo bo[SGPU_GRAPHICS_UAPI_HANDLES];
+    struct sgfx_bo bo[SGFX_CLIENT_BOS];
     uint16_t bo_ht[SGFX_BO_HT_SIZE];
     uint32_t submitted,completed,submit_gen,cmd_gen,msm_gen;
     bool initialized,failed,closed;

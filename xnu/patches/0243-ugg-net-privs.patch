@@ -1,0 +1,19 @@
+Subject: [PATCH 0243] ugg/net: grant network privilege checks (10001..10004) in sweet_amfi
+
+Unblocks com.apple.WebKit.Networking, cloudd, symptomsd, and dasd network
+socket/NECP privilege checks (PRIV_NET_PRIVILEGED_* 10001..10004) in
+sweet_sandbox_priv_grant() so Safari and system daemons can open sockets.
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -329,7 +329,8 @@ static int sweet_priv_logged_count;
+ static int
+ sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
+ {
+-	if (priv == PRIV_WORK_INTERVAL || priv == PRIV_GLOBAL_PROC_INFO) {
++	if (priv == PRIV_WORK_INTERVAL || priv == PRIV_GLOBAL_PROC_INFO ||
++	    (priv >= 10001 && priv <= 10004)) {
+ 		return 0;
+ 	}
+ 	char name[20];
