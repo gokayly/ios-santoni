@@ -22,13 +22,29 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	IOLock       *fLock;            /* swaps and client list */
  	OSArray      *fClients;
  	uint32_t      fSwapID;
-@@ -317,9 +320,19 @@
- 		fLogicalW = SWEET_FB_LOGICAL_W;
- 		fLogicalH = SWEET_FB_LOGICAL_H;
+@@ -309,17 +312,30 @@
  	}
+ 	/* Layers are always composed in 32-bit BGRA; the panel may be 24-bit. */
+ 	fRowBytes = fWidth * 4;
+-	int native = 0;
++	int native = 0, mode750 = 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
++	PE_parse_boot_argn("sweetfb_750p", &mode750, sizeof(mode750));
++	uint32_t targetW = mode750 ? 828u : SWEET_FB_LOGICAL_W;
++	uint32_t targetH = mode750 ? 1792u : SWEET_FB_LOGICAL_H;
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
+-	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
+-		fLogicalW = SWEET_FB_LOGICAL_W;
+-		fLogicalH = SWEET_FB_LOGICAL_H;
+-	}
 -	/* x rounded down to 4 pixels: the panel window must start 16-byte aligned (MDP fetch) */
 -	fOffX = ((int32_t)(fLogicalW - fWidth) / 2) & ~3;
 -	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
++	if (!native && fWidth <= targetW && fHeight <= targetH) {
++		fLogicalW = targetW;
++		fLogicalH = targetH;
++	}
 +	fScalePanel = (fBpp == 3 && !native && (fLogicalW > fWidth || fLogicalH > fHeight));
 +	fComposeW = fScalePanel ? fLogicalW : fWidth;
 +	fComposeH = fScalePanel ? fLogicalH : fHeight;
@@ -45,7 +61,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	fLock = IOLockAlloc();
  	fClients = OSArray::withCapacity(4);
  	if (fBpp == 4) {
-@@ -332,9 +345,9 @@
+@@ -332,9 +348,9 @@
  		 * santoni: a 24-bit panel is not a 32-bit IOSurface (bytesPerRow
  		 * 2160 < 4 * 720), and CoreAnimation would render 4-byte pixels
  		 * straight into it. Publish a 32-bit shadow frame instead, compose
@@ -57,7 +73,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  		    SWEET_FB_FORMAT_BGRA);
  		fPanelMem = IOMemoryDescriptor::withPhysicalAddress(fPhys,
  		    ((vm_size_t)fPanelStride * fHeight + page_size - 1) & ~(vm_size_t)(page_size - 1),
-@@ -749,6 +762,52 @@
+@@ -749,6 +765,52 @@
  	}
  }
  
@@ -110,7 +126,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  void
  AppleCLCD::blitPanel()
  {
-@@ -757,6 +816,22 @@
+@@ -757,6 +819,22 @@
  	}
  	sweet_bgra_to_bgr24(fPanelVA, fPanelStride, (const uint8_t *)fPixels,
  	    fRowBytes, fWidth, fHeight);
@@ -133,7 +149,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	/* Write-combining memory: complete the stores before the panel fetches. */
  	__asm__ volatile("dsb sy" ::: "memory");
  }
-@@ -1253,16 +1328,23 @@
+@@ -1253,16 +1331,23 @@
  				if (rw <= 0 || rh <= 0) { rw = (int32_t)s->width; rh = (int32_t)s->height; }
  				uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
  				uintptr_t src = s->kernelAddress();
@@ -162,7 +178,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  					__asm__ volatile("dsb sy" ::: "memory");
  					s->release();
  					return;
-@@ -1325,11 +1407,14 @@
+@@ -1325,11 +1410,14 @@
  		if (h > (int32_t)s->height - sy) {
  			h = (int32_t)s->height - sy;
  		}
@@ -182,7 +198,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  		}
  		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
  		    (uint64_t)(sx + w) * 4;
-@@ -1339,7 +1424,7 @@
+@@ -1339,7 +1427,7 @@
  		}
  		if (src != 0 && bpe == 4) {
  			for (int32_t y = 0; y < h; y++) {
@@ -191,7 +207,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
  				    (size_t)w * 4);
  			}
-@@ -1350,7 +1435,7 @@
+@@ -1350,7 +1438,7 @@
  		flipBack();
  	} else {
  		/* santoni: no MDP to scan the composed frame, push it to the panel. */

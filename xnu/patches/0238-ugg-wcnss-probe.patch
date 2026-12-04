@@ -48,7 +48,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,5160 @@
+@@ -0,0 +1,5167 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -2371,19 +2371,20 @@ new file mode 100644
 +	w_wr32(wf->dxe, UGG_DXE_TX_HIGH_OFF + UGG_DXE_CH_DEST_ADDR_OFF, wf->wq_tx);
 +
 +	/* Program & arm RX_L (ch1) */
-+	uint32_t rxl_next = ugg_dxe_slot(wf, UGG_DMA_RXL_DESC_OFF, 0)->d.phy_next_l;
++	uint32_t rxl_dst = ugg_dxe_slot(wf, UGG_DMA_RXL_DESC_OFF, 0)->d.dst_addr_l;
 +	w_wr32(wf->dxe, UGG_DXE_RX_LOW_OFF + UGG_DXE_CH_NEXT_DESC_OFF,
 +	    ugg_dxe_slot_pa(wf, UGG_DMA_RXL_DESC_OFF, 0));
 +	w_wr32(wf->dxe, UGG_DXE_RX_LOW_OFF + UGG_DXE_CH_SRC_ADDR_OFF, UGG_DXE_WQ_RX_L);
-+	w_wr32(wf->dxe, UGG_DXE_RX_LOW_OFF + UGG_DXE_CH_DEST_ADDR_OFF, rxl_next);
++	w_wr32(wf->dxe, UGG_DXE_RX_LOW_OFF + UGG_DXE_CH_DEST_ADDR_OFF, rxl_dst);
++	santoni_log_flush_now();
 +	w_wr32(wf->dxe, UGG_DXE_RX_LOW_OFF + UGG_DXE_CH_CTRL_OFF, UGG_DXE_DEF_CTL_RX_L);
 +
 +	/* Program & arm RX_H (ch3) */
-+	uint32_t rxh_next = ugg_dxe_slot(wf, UGG_DMA_RXH_DESC_OFF, 0)->d.phy_next_l;
++	uint32_t rxh_dst = ugg_dxe_slot(wf, UGG_DMA_RXH_DESC_OFF, 0)->d.dst_addr_l;
 +	w_wr32(wf->dxe, UGG_DXE_RX_HIGH_OFF + UGG_DXE_CH_NEXT_DESC_OFF,
 +	    ugg_dxe_slot_pa(wf, UGG_DMA_RXH_DESC_OFF, 0));
 +	w_wr32(wf->dxe, UGG_DXE_RX_HIGH_OFF + UGG_DXE_CH_SRC_ADDR_OFF, UGG_DXE_WQ_RX_H);
-+	w_wr32(wf->dxe, UGG_DXE_RX_HIGH_OFF + UGG_DXE_CH_DEST_ADDR_OFF, rxh_next);
++	w_wr32(wf->dxe, UGG_DXE_RX_HIGH_OFF + UGG_DXE_CH_DEST_ADDR_OFF, rxh_dst);
 +	w_wr32(wf->dxe, UGG_DXE_RX_HIGH_OFF + UGG_DXE_CH_CTRL_OFF, UGG_DXE_DEF_CTL_RX_H);
 +
 +	/* Keep INT_MASK=0 for GIC-safe polling via INT_SRC_RAW & descriptor VLD */
@@ -2394,6 +2395,7 @@ new file mode 100644
 +	    w_rd32(wf->dxe, UGG_DXE_REG_CSR_RESET),
 +	    w_rd32(wf->dxe, UGG_DXE_REG_CH_EN),
 +	    w_rd32(wf->ccu, UGG_CCU_DXE_INT_SELECT_PRONTO));
++	santoni_log_flush_now();
 +	return true;
 +}
 +
@@ -3975,6 +3977,7 @@ new file mode 100644
 +	ifnet_set_mtu(wf->ifp, ETHERMTU);
 +	ifnet_set_baudrate(wf->ifp, 54000000);
 +	ifnet_set_flags(wf->ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff);
++	santoni_log_flush_now();
 +	if (ifnet_attach(wf->ifp, NULL) != 0) {
 +		printf("UGG WCNSS: en0 ifnet_attach failed\n");
 +		wf->ifp = NULL;
@@ -3983,12 +3986,14 @@ new file mode 100644
 +	ifnet_set_lladdr(wf->ifp, wf->self_mac, ETHER_ADDR_LEN);
 +	ifnet_set_flags(wf->ifp, IFF_UP | ((wf->state == UGG_STA_UP) ? IFF_RUNNING : 0), IFF_UP | IFF_RUNNING);
 +	(void)proto_plumb(PF_INET, wf->ifp);
++	santoni_log_flush_now();
 +	if (ugg_wifi_ioreg_cb != NULL) {
 +		ugg_wifi_ioreg_cb(wf->self_mac);
 +	}
 +	printf("UGG WCNSS: attached BSD interface en0 (%02x:%02x:%02x:%02x:%02x:%02x)\n",
 +	    wf->self_mac[0], wf->self_mac[1], wf->self_mac[2],
 +	    wf->self_mac[3], wf->self_mac[4], wf->self_mac[5]);
++	santoni_log_flush_now();
 +}
 +
 +static bool
@@ -4594,8 +4599,10 @@ new file mode 100644
 +		return;
 +	}
 +	if (!ugg_hal_add_sta_self(wf)) {
++		santoni_log_flush_now();
 +		return;
 +	}
++	santoni_log_flush_now();
 +	ugg_wifi_create_en0(wf);
 +	santoni_log_flush_now();
 +
