@@ -40,7 +40,7 @@ diff --git a/iokit/Kernel/arm/UggWiFiNub.cpp b/iokit/Kernel/arm/UggWiFiNub.cpp
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/UggWiFiNub.cpp
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,118 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / WCN3680) IORegistry Wi-Fi nubs.
 + *
@@ -129,6 +129,7 @@ new file mode 100644
 +	IO80211Controller *ctl = OSTypeAlloc(IO80211Controller);
 +	if (ctl != NULL && ctl->init()) {
 +		ctl->setName("wlan");
++		ctl->setProperty("IOProviderClass", "IO80211Controller");
 +		ugg_wifi_set_common_props(ctl, mac);
 +		if (provider != NULL) {
 +			ctl->attach(provider);
@@ -138,6 +139,7 @@ new file mode 100644
 +		IO80211Interface *iface = OSTypeAlloc(IO80211Interface);
 +		if (iface != NULL && iface->init()) {
 +			iface->setName("en0");
++			iface->setProperty("IOProviderClass", "IO80211Interface");
 +			ugg_wifi_set_common_props(iface, mac);
 +			iface->attach(ctl);
 +			iface->registerService();

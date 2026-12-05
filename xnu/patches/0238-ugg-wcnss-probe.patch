@@ -48,7 +48,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,5354 @@
+@@ -0,0 +1,5380 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -108,6 +108,29 @@ new file mode 100644
 +    struct sockaddr *netmask, int flags, struct rtentry **ret_nrt);
 +extern void sweet_dcache_flush(vm_offset_t addr, unsigned length);
 +extern void santoni_log_flush_now(void);
++extern int santoni_sdhci_write_log_blocks(uint64_t lba, uint32_t count, const void *buf);
++extern uint64_t santoni_log_sys_first_block(void);
++
++/* Direct-to-eMMC breadcrumbs in the last ring sector (bypasses the log
++ * flusher thread, so they survive even if it wedges or disables itself). */
++static uint32_t ugg_crumb_seq;
++static void
++ugg_crumb(uint32_t code)
++{
++	static uint8_t blk[512];
++	static uint64_t base;
++	if (ugg_crumb_seq > 512u) return;
++	if (base == 0) {
++		base = santoni_log_sys_first_block();
++		if (base == 0) return;
++	}
++	bzero(blk, sizeof(blk));
++	memcpy(blk, "UGGCRUMB1", 9);
++	uint32_t seq = ++ugg_crumb_seq;
++	memcpy(blk + 16, &code, 4);
++	memcpy(blk + 20, &seq, 4);
++	(void)santoni_sdhci_write_log_blocks(base + 8191u, 1u, blk);
++}
 +typedef void (*ugg_wifi_ioreg_cb_t)(const uint8_t mac[6]);
 +static ugg_wifi_ioreg_cb_t ugg_wifi_ioreg_cb;
 +void ugg_wifi_register_ioreg(ugg_wifi_ioreg_cb_t fn);
@@ -2445,6 +2468,7 @@ new file mode 100644
 +{
 +	if (wf == NULL || wf->dxe == 0 || len < 24u || len > UGG_TX_BUF_STRIDE) return false;
 +	bool is_low = is_data;
++	ugg_crumb(31u);
 +	ugg_dxe_reap_tx_ch(wf, is_low);
 +
 +	uint32_t desc_off = is_low ? UGG_DMA_TXL_DESC_OFF : UGG_DMA_TXH_DESC_OFF;
@@ -2538,6 +2562,7 @@ new file mode 100644
 +	w_wr32(wf->dxe,
 +	    is_low ? (UGG_DXE_TX_LOW_OFF + UGG_DXE_CH_CTRL_OFF) : (UGG_DXE_TX_HIGH_OFF + UGG_DXE_CH_CTRL_OFF),
 +	    is_low ? UGG_DXE_DEF_CTL_TX_L : UGG_DXE_DEF_CTL_TX_H);
++	ugg_crumb(30u);
 +	{
 +		static bool logged_first_tx;
 +		if (!logged_first_tx) {
@@ -2582,6 +2607,7 @@ new file mode 100644
 +			logged_rx_enter = true;
 +			printf("UGG WCNSS: first poll RX_H st=0x%08x\n", st);
 +			santoni_log_flush_now();
++			ugg_crumb(13u);
 +		}
 +	}
 +	for (uint32_t iter = 0; iter < count; iter++) {
@@ -2647,15 +2673,16 @@ new file mode 100644
 +		logged_poll_steps = true;
 +		printf("UGG WCNSS: poll_all enter (first)\n");
 +		santoni_log_flush_now();
++		ugg_crumb(10u);
 +	}
 +	ugg_dxe_reap_tx_ch(wf, false);
-+	if (first_poll) { printf("UGG WCNSS: poll_all reapH done (first)\n"); santoni_log_flush_now(); }
++	if (first_poll) { printf("UGG WCNSS: poll_all reapH done (first)\n"); santoni_log_flush_now(); ugg_crumb(11u); }
 +	ugg_dxe_reap_tx_ch(wf, true);
-+	if (first_poll) { printf("UGG WCNSS: poll_all reapL done (first)\n"); santoni_log_flush_now(); }
++	if (first_poll) { printf("UGG WCNSS: poll_all reapL done (first)\n"); santoni_log_flush_now(); ugg_crumb(12u); }
 +	uint32_t n = ugg_dxe_poll_rx_ch(wf, false);
-+	if (first_poll) { printf("UGG WCNSS: poll_all rxH done n=%u (first)\n", n); santoni_log_flush_now(); }
++	if (first_poll) { printf("UGG WCNSS: poll_all rxH done n=%u (first)\n", n); santoni_log_flush_now(); ugg_crumb(14u); }
 +	n += ugg_dxe_poll_rx_ch(wf, true);
-+	if (first_poll) { printf("UGG WCNSS: poll_all rxL done n=%u (first)\n", n); santoni_log_flush_now(); }
++	if (first_poll) { printf("UGG WCNSS: poll_all rxL done n=%u (first)\n", n); santoni_log_flush_now(); ugg_crumb(15u); }
 +	return n;
 +}
 +
@@ -4052,7 +4079,7 @@ new file mode 100644
 +		ifmr->ifm_current = IFM_IEEE80211 | IFM_AUTO;
 +		ifmr->ifm_active  = IFM_IEEE80211 | IFM_AUTO;
 +		ifmr->ifm_mask    = 0;
-+		ifmr->ifm_status  = IFM_AVALID | ((ugg_wf != NULL && ugg_wf->state == UGG_STA_UP) ? IFM_ACTIVE : 0);
++		ifmr->ifm_status  = IFM_AVALID | ((ugg_wf != NULL && ugg_wf->power_on) ? IFM_ACTIVE : 0);
 +		if (ifmr->ifm_count == 0) ifmr->ifm_count = 1;
 +		ret = 0;
 +		goto out;
@@ -4482,7 +4509,7 @@ new file mode 100644
 +			}
 +			ugg_wcnss_sleep_ms(3);
 +		}
-+		if (i == 0u) { printf("UGG WCNSS: ch1 dwell done -> END_SCAN\n"); santoni_log_flush_now(); }
++		if (i == 0u) { printf("UGG WCNSS: ch1 dwell done -> END_SCAN\n"); santoni_log_flush_now(); ugg_crumb(40u); }
 +		(void)ugg_hal_end_scan(wf, ch);
 +		if (i == 0u) {
 +			printf("UGG WCNSS: END_SCAN ch1 done (aps=%u)\n", wf->num_aps);
@@ -4674,7 +4701,6 @@ new file mode 100644
 +		printf("UGG WCNSS: SWITCH_CHANNEL(%u) failed\n", wf->ap_chan);
 +		return false;
 +	}
-+	(void)ugg_hal_set_link_st(wf, wf->ap_bssid, UGG_HAL_LINK_PREASSOC);
 +	if (!ugg_hal_join(wf, wf->ap_bssid, wf->ap_chan)) {
 +		printf("UGG WCNSS: HAL_JOIN failed\n");
 +		return false;
