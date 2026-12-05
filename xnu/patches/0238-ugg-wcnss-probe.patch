@@ -48,7 +48,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,5336 @@
+@@ -0,0 +1,5360 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -4015,8 +4015,15 @@ new file mode 100644
 +ugg_wifi_if_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
 +{
 +	static uint32_t ioctl_dbg;
++	static uint8_t a8211_seen[512];
 +	uint32_t rtype = (data != NULL && (cmd == SIOCGA8211 || cmd == SIOCSA8211)) ?
 +	    ((const struct ugg_a8211req *)data)->req_type : 0u;
++	uint32_t in_len = 0u, in_val = 0u;
++	if (data != NULL && (cmd == SIOCGA8211 || cmd == SIOCSA8211)) {
++		const struct ugg_a8211req *rq = (const struct ugg_a8211req *)data;
++		in_len = rq->req_len;
++		in_val = rq->req_val;
++	}
 +	bool trace = (ioctl_dbg < 24u);
 +	if (trace) {
 +		ioctl_dbg++;
@@ -4064,6 +4071,23 @@ new file mode 100644
 +	if (trace) {
 +		printf("UGG WCNSS: if_ioctl exit cmd=0x%lx t=%u -> %d\n", cmd, rtype, ret);
 +		santoni_log_flush_now();
++	}
++	if (data != NULL && (cmd == SIOCGA8211 || cmd == SIOCSA8211)) {
++		bool logit = false;
++		if (rtype < 512u) {
++			if (a8211_seen[rtype] < 8u) {
++				a8211_seen[rtype]++;
++				logit = true;
++			}
++		} else {
++			logit = true;
++		}
++		if (ret != 0 && ret != EOPNOTSUPP) logit = true;
++		if (logit) {
++			printf("UGG WCNSS: a8211 %s t=%u in_len=%u val=%u -> %d\n",
++			    cmd == SIOCGA8211 ? "GET" : "SET", rtype, in_len, in_val, (int)ret);
++			santoni_log_flush_now();
++		}
 +	}
 +	return ret;
 +}

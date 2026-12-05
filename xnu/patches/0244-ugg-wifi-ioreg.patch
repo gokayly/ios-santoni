@@ -128,7 +128,7 @@ new file mode 100644
 +
 +	IO80211Controller *ctl = OSTypeAlloc(IO80211Controller);
 +	if (ctl != NULL && ctl->init()) {
-+		ctl->setName("wlan0");
++		ctl->setName("wlan");
 +		ugg_wifi_set_common_props(ctl, mac);
 +		if (provider != NULL) {
 +			ctl->attach(provider);
