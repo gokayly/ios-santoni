@@ -48,7 +48,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,5360 @@
+@@ -0,0 +1,5340 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -2376,7 +2376,6 @@ new file mode 100644
 +	    ugg_dxe_slot_pa(wf, UGG_DMA_RXL_DESC_OFF, 0));
 +	w_wr32(wf->dxe, UGG_DXE_RX_LOW_OFF + UGG_DXE_CH_SRC_ADDR_OFF, UGG_DXE_WQ_RX_L);
 +	w_wr32(wf->dxe, UGG_DXE_RX_LOW_OFF + UGG_DXE_CH_DEST_ADDR_OFF, rxl_dst);
-+	santoni_log_flush_now();
 +	w_wr32(wf->dxe, UGG_DXE_RX_LOW_OFF + UGG_DXE_CH_CTRL_OFF, UGG_DXE_DEF_CTL_RX_L);
 +
 +	/* Program & arm RX_H (ch3) */
@@ -2395,7 +2394,6 @@ new file mode 100644
 +	    w_rd32(wf->dxe, UGG_DXE_REG_CSR_RESET),
 +	    w_rd32(wf->dxe, UGG_DXE_REG_CH_EN),
 +	    w_rd32(wf->ccu, UGG_CCU_DXE_INT_SELECT_PRONTO));
-+	santoni_log_flush_now();
 +	return true;
 +}
 +
@@ -2426,10 +2424,10 @@ new file mode 100644
 +		if (!logged_reap) {
 +			logged_reap = true;
 +			printf("UGG WCNSS: first reap TX_%s st=0x%08x\n", is_low ? "L" : "H", st);
-+			santoni_log_flush_now();
 +		}
 +	}
-+	while (*tail != head) {
++	uint32_t reap_iter = 0;
++	while (*tail != head && reap_iter++ < n_pairs) {
 +		uint32_t pair = (*tail) % n_pairs;
 +		struct ugg_dxe_desc_slot *s_bd  = ugg_dxe_slot(wf, desc_off, pair * 2u);
 +		struct ugg_dxe_desc_slot *s_skb = ugg_dxe_slot(wf, desc_off, pair * 2u + 1u);
@@ -2547,7 +2545,6 @@ new file mode 100644
 +			printf("UGG WCNSS: first DXE TX_%s pair=%u bd=0x%x pkt=0x%x len=%u ch_st=0x%08x\n",
 +			    is_low ? "L" : "H", pair, bd_pa, pkt_pa, len,
 +			    w_rd32(wf->dxe, (is_low ? UGG_DXE_TX_LOW_OFF : UGG_DXE_TX_HIGH_OFF) + UGG_DXE_CH_STATUS_OFF));
-+			santoni_log_flush_now();
 +		}
 +	}
 +	return true;
@@ -2584,7 +2581,6 @@ new file mode 100644
 +		if (!logged_rx_enter && !is_low) {
 +			logged_rx_enter = true;
 +			printf("UGG WCNSS: first poll RX_H st=0x%08x\n", st);
-+			santoni_log_flush_now();
 +		}
 +	}
 +	for (uint32_t iter = 0; iter < count; iter++) {
@@ -2610,7 +2606,6 @@ new file mode 100644
 +				logged_rx_pkt = true;
 +				printf("UGG WCNSS: first RX_%s pkt hoff=%u mlen=%u f0=0x%02x\n",
 +				    is_low ? "L" : "H", hoff, mlen, *(const uint8_t *)(bva + hoff));
-+				santoni_log_flush_now();
 +			}
 +			ugg_wifi_rx_80211(wf, &bd, (const uint8_t *)(bva + hoff), mlen);
 +		}
@@ -2635,11 +2630,21 @@ new file mode 100644
 +static uint32_t
 +ugg_dxe_poll_all(struct ugg_wifi_ctx *wf)
 +{
++	static bool logged_poll_steps;
++	bool first_poll = !logged_poll_steps;
 +	if (wf == NULL || wf->dxe == 0) return 0;
++	if (first_poll) {
++		logged_poll_steps = true;
++		printf("UGG WCNSS: poll_all enter (first)\n");
++	}
 +	ugg_dxe_reap_tx_ch(wf, false);
++	if (first_poll) printf("UGG WCNSS: poll_all reapH done (first)\n");
 +	ugg_dxe_reap_tx_ch(wf, true);
++	if (first_poll) printf("UGG WCNSS: poll_all reapL done (first)\n");
 +	uint32_t n = ugg_dxe_poll_rx_ch(wf, false);
++	if (first_poll) printf("UGG WCNSS: poll_all rxH done n=%u (first)\n", n);
 +	n += ugg_dxe_poll_rx_ch(wf, true);
++	if (first_poll) printf("UGG WCNSS: poll_all rxL done n=%u (first)\n", n);
 +	return n;
 +}
 +
@@ -4028,7 +4033,6 @@ new file mode 100644
 +	if (trace) {
 +		ioctl_dbg++;
 +		printf("UGG WCNSS: if_ioctl enter cmd=0x%lx t=%u\n", cmd, rtype);
-+		santoni_log_flush_now();
 +	}
 +	errno_t ret = EOPNOTSUPP;
 +	if (cmd == SIOCGIFMEDIA || cmd == UGG_SIOCGIFMEDIA) {
@@ -4070,7 +4074,6 @@ new file mode 100644
 +out:
 +	if (trace) {
 +		printf("UGG WCNSS: if_ioctl exit cmd=0x%lx t=%u -> %d\n", cmd, rtype, ret);
-+		santoni_log_flush_now();
 +	}
 +	if (data != NULL && (cmd == SIOCGA8211 || cmd == SIOCSA8211)) {
 +		bool logit = false;
@@ -4086,7 +4089,6 @@ new file mode 100644
 +		if (logit) {
 +			printf("UGG WCNSS: a8211 %s t=%u in_len=%u val=%u -> %d\n",
 +			    cmd == SIOCGA8211 ? "GET" : "SET", rtype, in_len, in_val, (int)ret);
-+			santoni_log_flush_now();
 +		}
 +	}
 +	return ret;
@@ -4138,7 +4140,6 @@ new file mode 100644
 +	ifnet_set_mtu(wf->ifp, ETHERMTU);
 +	ifnet_set_baudrate(wf->ifp, 54000000);
 +	ifnet_set_flags(wf->ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff);
-+	santoni_log_flush_now();
 +	if (ifnet_attach(wf->ifp, NULL) != 0) {
 +		printf("UGG WCNSS: en0 ifnet_attach failed\n");
 +		wf->ifp = NULL;
@@ -4147,14 +4148,12 @@ new file mode 100644
 +	ifnet_set_lladdr(wf->ifp, wf->self_mac, ETHER_ADDR_LEN);
 +	ifnet_set_flags(wf->ifp, IFF_UP | ((wf->state == UGG_STA_UP) ? IFF_RUNNING : 0), IFF_UP | IFF_RUNNING);
 +	(void)proto_plumb(PF_INET, wf->ifp);
-+	santoni_log_flush_now();
 +	if (ugg_wifi_ioreg_cb != NULL) {
 +		ugg_wifi_ioreg_cb(wf->self_mac);
 +	}
 +	printf("UGG WCNSS: attached BSD interface en0 (%02x:%02x:%02x:%02x:%02x:%02x)\n",
 +	    wf->self_mac[0], wf->self_mac[1], wf->self_mac[2],
 +	    wf->self_mac[3], wf->self_mac[4], wf->self_mac[5]);
-+	santoni_log_flush_now();
 +}
 +
 +static bool
@@ -4418,7 +4417,6 @@ new file mode 100644
 +	if (!ugg_hal_init_scan(wf)) {
 +		wf->scanning = false;
 +		printf("UGG WCNSS: INIT_SCAN failed\n");
-+		santoni_log_flush_now();
 +		return;
 +	}
 +	printf("UGG WCNSS: INIT_SCAN OK\n");
@@ -4468,7 +4466,6 @@ new file mode 100644
 +			if (i == 0u && ms == 0u) {
 +				printf("UGG WCNSS: ch1 first poll=%u beacons=%llu err=%llu\n",
 +				    pn, (unsigned long long)wf->cnt_beacons, (unsigned long long)wf->cnt_dxe_err);
-+				santoni_log_flush_now();
 +			}
 +			ugg_wcnss_sleep_ms(3);
 +		}
@@ -4750,7 +4747,6 @@ new file mode 100644
 +	ugg_wifi_post_kev(2u, wf->ap_ssid, wf->ap_ssid_len);
 +	ugg_wifi_post_kev(3u, wf->ap_bssid, 6u);
 +	ugg_wifi_post_kev(4u, kev_ld, sizeof(kev_ld));
-+	santoni_log_flush_now();
 +
 +	if (wf->conf.has_ip) {
 +		(void)ugg_wifi_apply_ipv4(wf, wf->conf.ip_hbo, wf->conf.mask_hbo, wf->conf.gw_hbo,
@@ -4792,21 +4788,16 @@ new file mode 100644
 +		return;
 +	}
 +	if (!ugg_hal_add_sta_self(wf)) {
-+		santoni_log_flush_now();
 +		return;
 +	}
-+	santoni_log_flush_now();
 +	ugg_wifi_create_en0(wf);
-+	santoni_log_flush_now();
 +
 +	ugg_wifi_do_scan(wf, NULL, 0);
-+	santoni_log_flush_now();
 +	if (wf->conf.valid) {
 +		(void)ugg_wifi_connect(wf);
 +	} else {
 +		printf("UGG WCNSS: en0 ready (awaiting Settings Wi-Fi or /var/mobile/wifi.conf)\n");
 +	}
-+	santoni_log_flush_now();
 +
 +	/* Steady-state 1 ms data/control poll loop */
 +	uint32_t ticks = 0;
@@ -4818,7 +4809,6 @@ new file mode 100644
 +		if (wf->req_disassoc) {
 +			wf->req_disassoc = false;
 +			ugg_wifi_disconnect(wf);
-+			santoni_log_flush_now();
 +		}
 +		if (wf->req_scan) {
 +			uint8_t sbuf[32], slen = 0;
@@ -4828,7 +4818,6 @@ new file mode 100644
 +			if (slen > 0u && slen <= 32u) memcpy(sbuf, wf->req_scan_ssid, slen);
 +			lck_mtx_unlock(wf->ioctl_lock);
 +			ugg_wifi_do_scan(wf, slen ? sbuf : NULL, slen);
-+			santoni_log_flush_now();
 +		}
 +		if (wf->req_connect) {
 +			lck_mtx_lock(wf->ioctl_lock);
@@ -4836,7 +4825,6 @@ new file mode 100644
 +			wf->conf = wf->req_conf;
 +			lck_mtx_unlock(wf->ioctl_lock);
 +			(void)ugg_wifi_connect(wf);
-+			santoni_log_flush_now();
 +		}
 +
 +		if (wf->state == UGG_STA_UP) {
@@ -5076,20 +5064,17 @@ new file mode 100644
 +		if (ugg_read_file_buf(nv_path, nv, 65536u, &nv_len) != 0) nv_len = 0;
 +	}
 +	struct ugg_smd_chan ctrl_ch, wlan_ch;
-+	santoni_log_flush_now();
 +	bool ctrl_ok = false;
 +	for (unsigned retry = 0; retry < 3u; retry++) {
 +		if (!ugg_smd_open_chan(&ctrl_ch, "WCNSS_CTRL", ctrl_info, ctrl_fifo, ctrl_fsz, ctrl_word, UGG_WCNSS_IPC_BIT)) {
 +			printf("UGG WCNSS: WCNSS_CTRL open attempt %u failed\n", retry + 1u);
 +		} else {
-+			santoni_log_flush_now();
 +			if (ugg_wcnss_ctrl_setup(&ctrl_ch, nv, nv_len)) {
 +				ctrl_ok = true;
 +				break;
 +			}
 +			printf("UGG WCNSS: WCNSS_CTRL setup attempt %u failed\n", retry + 1u);
 +		}
-+		santoni_log_flush_now();
 +		ugg_wcnss_sleep_ms(500);
 +	}
 +	if (!ctrl_ok) {
@@ -5099,7 +5084,6 @@ new file mode 100644
 +	} else if (!ugg_wlan_ctrl_start(&wlan_ch, nv, nv_len)) {
 +		printf("UGG WCNSS: ugg_wlan_ctrl_start failed\n");
 +	} else {
-+		santoni_log_flush_now();
 +		if (nv != NULL) { kfree_data(nv, 65536u); nv = NULL; }
 +		if (ugg_wcnss_mode >= 5) {
 +			ugg_wifi_run_stage45(&wlan_ch);
@@ -5324,14 +5308,12 @@ new file mode 100644
 +	 * BEFORE releasing Pronto ARM9 from reset! */
 +	ugg_wcnss_power_iris();
 +	ugg_wcnss_sleep_ms(1000);
-+	santoni_log_flush_now();
 +
 +	/* Step 4: PAS_AUTH_AND_RESET(id=6) */
 +	rc = ugg_scm_call_retry(use64, UGG_SCM_PAS_AUTH_RESET,
 +	    UGG_SCM_ARGS1(0), UGG_PAS_ID_WCNSS, 0, 0, &r1);
 +	printf("UGG WCNSS: PAS_AUTH_AND_RESET(id=6) rc=%d r1=0x%llx\n",
 +	    rc, (unsigned long long)r1);
-+	santoni_log_flush_now();
 +	if (rc != 0) {
 +		return;
 +	}
@@ -5344,10 +5326,8 @@ new file mode 100644
 +		    *(volatile uint32_t *)(p + 0x00), *(volatile uint32_t *)(p + 0x04),
 +		    *(volatile uint32_t *)(p + 0x08), *(volatile uint32_t *)(p + 0x0c));
 +	}
-+	santoni_log_flush_now();
 +	ugg_scan_smem_smd();
 +	printf("UGG WCNSS: Stage-2/3 PAS + Iris + HAL boot complete\n");
-+	santoni_log_flush_now();
 +}
 +
 +static void
