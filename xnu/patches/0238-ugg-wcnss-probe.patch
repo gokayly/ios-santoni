@@ -48,7 +48,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,5380 @@
+@@ -0,0 +1,5400 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -113,6 +113,21 @@ new file mode 100644
 +
 +/* Direct-to-eMMC breadcrumbs in the last ring sector (bypasses the log
 + * flusher thread, so they survive even if it wedges or disables itself). */
++/* Boot-arg bisect gates: bit0 skip reap loop, bit1 skip TX kick,
++ * bit2 directed probes as broadcast, bit3 skip RX ENCH kick,
++ * bit4 skip reap entirely, bit5 tx_80211 no-op after entry crumb. */
++static int
++ugg_dbg_flags(void)
++{
++	static int flags = -1;
++	if (flags < 0) {
++		int v = 0;
++		(void)PE_parse_boot_argn("uggdbg", &v, sizeof(v));
++		flags = v;
++	}
++	return flags;
++}
++
 +static uint32_t ugg_crumb_seq;
 +static void
 +ugg_crumb(uint32_t code)
@@ -2431,6 +2446,7 @@ new file mode 100644
 +	uint32_t *tail    = is_low ? &wf->txl_tail : &wf->txh_tail;
 +	uint32_t head     = is_low ? wf->txl_head : wf->txh_head;
 +
++	if (ugg_dbg_flags() & 16) return;
 +	uint32_t st = w_rd32(wf->dxe, ch_off + UGG_DXE_CH_STATUS_OFF);
 +	if (st & (UGG_DXE_CH_STAT_INT_DONE | UGG_DXE_CH_STAT_INT_ED | UGG_DXE_CH_STAT_INT_ERR)) {
 +		w_wr32(wf->dxe, UGG_DXE_0_INT_CLR, ch_mask);
@@ -2449,6 +2465,7 @@ new file mode 100644
 +			printf("UGG WCNSS: first reap TX_%s st=0x%08x\n", is_low ? "L" : "H", st);
 +		}
 +	}
++	if (ugg_dbg_flags() & 1) return;
 +	uint32_t reap_iter = 0;
 +	while (*tail != head && reap_iter++ < n_pairs) {
 +		uint32_t pair = (*tail) % n_pairs;
@@ -2469,6 +2486,7 @@ new file mode 100644
 +	if (wf == NULL || wf->dxe == 0 || len < 24u || len > UGG_TX_BUF_STRIDE) return false;
 +	bool is_low = is_data;
 +	ugg_crumb(31u);
++	if (ugg_dbg_flags() & 32) return true;
 +	ugg_dxe_reap_tx_ch(wf, is_low);
 +
 +	uint32_t desc_off = is_low ? UGG_DMA_TXL_DESC_OFF : UGG_DMA_TXH_DESC_OFF;
@@ -2559,9 +2577,11 @@ new file mode 100644
 +	(*head)++;
 +	if (is_low) wf->cnt_txl++; else wf->cnt_txh++;
 +
-+	w_wr32(wf->dxe,
++	if (!(ugg_dbg_flags() & 2)) {
++		w_wr32(wf->dxe,
 +	    is_low ? (UGG_DXE_TX_LOW_OFF + UGG_DXE_CH_CTRL_OFF) : (UGG_DXE_TX_HIGH_OFF + UGG_DXE_CH_CTRL_OFF),
 +	    is_low ? UGG_DXE_DEF_CTL_TX_L : UGG_DXE_DEF_CTL_TX_H);
++	}
 +	ugg_crumb(30u);
 +	{
 +		static bool logged_first_tx;
@@ -2657,7 +2677,7 @@ new file mode 100644
 +		got++;
 +		if (is_low) wf->cnt_rxl++; else wf->cnt_rxh++;
 +	}
-+	if (got > 0) {
++	if (got > 0 && !(ugg_dbg_flags() & 8)) {
 +		w_wr32(wf->dxe, UGG_DXE_ENCH_ADDR, ch_mask);
 +	}
 +	return got;
