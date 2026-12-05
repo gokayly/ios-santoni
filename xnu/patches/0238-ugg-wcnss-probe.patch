@@ -48,7 +48,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,5254 @@
+@@ -0,0 +1,5336 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -2812,7 +2812,16 @@ new file mode 100644
 +	static const uint16_t dsss[4] = { 0x82, 0x84, 0x8B, 0x96 };
 +	static const uint16_t ofdm[8] = { 0x0C, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6C };
 +	bzero(s, sizeof(*s));
-+	memcpy(s->bssid, wf->ap_bssid, 6);
++	/*
++	 * Linux only fills sta->bssid in the post-association path
++	 * (wcn36xx_smd_set_sta_params(): the memcpy is guarded by "if (sta)").
++	 * The pre-association CONFIG_BSS passes sta == NULL, so bssid stays
++	 * zero.  Sending the AP BSSID here makes the firmware try to resolve
++	 * a peer that does not exist yet and CONFIG_BSS fails with MEM_FAIL.
++	 */
++	if (has_peer) {
++		memcpy(s->bssid, wf->ap_bssid, 6);
++	}
 +	memcpy(s->mac, wf->self_mac, 6);
 +	s->type                     = 0u; /* self in STA mode */
 +	s->short_preamble_supported = 1u;
@@ -2824,13 +2833,45 @@ new file mode 100644
 +	s->bssid_index              = wf->bss_index;
 +	if (has_peer) {
 +		s->aid = wf->aid;
-+	}
-+	/* Negotiated legacy 11a/11g OFDM rates (matches Assoc Req without HT/WMM IE) */
-+	s->supported_rates.op_rate_mode = (wf->ap_chan > 14u) ? 5u /* STA_11a */ : 4u /* STA_11bg */;
-+	if (wf->ap_chan <= 14u) {
++		/* Negotiated legacy 11a/11g OFDM rates (matches Assoc Req without HT/WMM IE) */
++		s->supported_rates.op_rate_mode = (wf->ap_chan > 14u) ? 5u /* STA_11a */ : 4u /* STA_11bg */;
++		if (wf->ap_chan <= 14u) {
++			memcpy(s->supported_rates.dsss_rates, dsss, sizeof(dsss));
++		}
++		memcpy(s->supported_rates.ofdm_rates, ofdm, sizeof(ofdm));
++	} else {
++		/*
++		 * Exact Linux pre-association defaults for WCN3680 (Iris).
++		 * wcn36xx_smd_set_sta_params(sta == NULL) fills the legacy
++		 * tables via wcn36xx_set_default_rates(), the v1 conversion
++		 * copies them, and wcn36xx_set_default_rates_v1() then forces
++		 * op_rate_mode = STA_11ac and the VHT MCS maps to 0_9 (0).
++		 * The firmware sizes internal rate tables from these fields
++		 * while allocating the BSS; leaving them zero (as we did
++		 * before) makes CONFIG_BSS return MEM_FAIL (status 5).
++		 */
++		s->supported_rates.op_rate_mode = 7u; /* STA_11ac */
 +		memcpy(s->supported_rates.dsss_rates, dsss, sizeof(dsss));
++		memcpy(s->supported_rates.ofdm_rates, ofdm, sizeof(ofdm));
++		s->supported_rates.supported_mcs_set[0] = 0xFFu;
++		s->supported_rates.vht_rx_mcs_map  = 0u; /* VHT_MCS_SUPPORT_0_9 */
++		s->supported_rates.vht_tx_mcs_map  = 0u; /* VHT_MCS_SUPPORT_0_9 */
++		s->ht_capable           = 1u;
++		s->tx_channel_width_set = 1u;
++		s->lsig_txop_protection = 1u;
++		s->max_ampdu_size       = 3u;
++		s->max_ampdu_density    = 5u;
++		s->max_amsdu_size       = 0u;
++		s->sgi_20mhz            = 1u;
++		s->sgi_40mhz            = 1u;
++		s->green_field_capable  = 1u;
++		s->delayed_ba_support   = 0u;
++		s->dsss_cck_mode_40mhz  = 1u;
++		/* bit0 ht_ldpc_enabled, bit3 vht_tx_mu_beamformee_capable */
++		s->ldpc_bf_flags        = 0x09u;
++		s->vht_capable          = 1u;
++		s->vht_tx_channel_width_set = 0u;
 +	}
-+	memcpy(s->supported_rates.ofdm_rates, ofdm, sizeof(ofdm));
 +}
 +
 +static bool
@@ -2847,13 +2888,29 @@ new file mode 100644
 +	memcpy(b->self_mac_addr, wf->self_mac, 6);
 +	b->bss_type                  = 0u; /* INFRASTRUCTURE */
 +	b->oper_mode                 = 1u; /* STA */
-+	b->nw_type                   = (wf->ap_chan > 14u) ? 0u /* 11A */ : 2u /* 11G */;
++	/*
++	 * Linux wcn36xx_smd_set_bss_nw_type(): 5 GHz is always 11A, and in
++	 * 2.4 GHz a NULL station (pre-association) is 11B; 11N/11G are only
++	 * selected once the peer's HT/legacy capabilities are known.
++	 */
++	if (wf->ap_chan > 14u) {
++		b->nw_type = 0u; /* 11A */
++	} else if (!has_peer) {
++		b->nw_type = 1u; /* 11B */
++	} else {
++		b->nw_type = 2u; /* 11G */
++	}
 +	b->short_slot_time_supported = 1u;
 +	b->beacon_interval           = wf->ap_bintval ? wf->ap_bintval : 100u;
 +	b->dtim_period               = wf->ap_dtim ? wf->ap_dtim : 1u;
 +	b->oper_channel              = wf->ap_chan;
-+	b->ssid_len                  = wf->ap_ssid_len;
-+	memcpy(b->ssid, wf->ap_ssid, wf->ap_ssid_len);
++	/*
++	 * vif_priv->ssid is only populated for AP/IBSS in Linux; mac80211 never
++	 * emits BSS_CHANGED_SSID for a managed station.  A non-empty SSID here
++	 * makes the firmware reserve AP-side resources and CONFIG_BSS fails
++	 * with MEM_FAIL (status 5), so keep it empty exactly like Linux.
++	 */
++	b->ssid_len                  = 0u;
 +	b->action                    = update ? 1u : 0u;
 +	b->wcn36xx_hal_persona       = 0u; /* STA_MODE */
 +	b->max_tx_power              = 25;
@@ -2867,7 +2924,19 @@ new file mode 100644
 +	struct ugg_hal_config_bss_rsp rsp;
 +	memcpy(&rsp, wf->hal_rx, sizeof(rsp));
 +	if (rsp.status != 0u) {
-+		printf("UGG WCNSS: CONFIG_BSS_V1(upd=%u) err=%u\n", update ? 1u : 0u, rsp.status);
++		printf("UGG WCNSS: CONFIG_BSS_V1(upd=%u) err=%u (rsp type=%u len=%u req_len=%u nw=%u ssid=%u peer=%u ht=%u vht=%u mcs0=%02x)\n",
++		    update ? 1u : 0u, rsp.status, rsp.hdr.msg_type, (unsigned)rlen, (unsigned)sizeof(*req),
++		    (unsigned)b->nw_type, (unsigned)b->ssid_len, has_peer ? 1u : 0u,
++		    (unsigned)b->sta.ht_capable, (unsigned)b->sta.vht_capable,
++		    (unsigned)b->sta.supported_rates.supported_mcs_set[0]);
++		/*
++		 * The firmware has only two BSS slots.  If it allocated one and
++		 * then failed, keep the handle so the fail path can DELETE_BSS it
++		 * instead of leaking the slot forever.
++		 */
++		if (rsp.bss_index < 2u) {
++			wf->bss_index = rsp.bss_index;
++		}
 +		return false;
 +	}
 +	wf->bss_index          = rsp.bss_index;
@@ -2969,12 +3038,25 @@ new file mode 100644
 +ugg_hal_delete_bss(struct ugg_wifi_ctx *wf)
 +{
 +	if (wf->bss_index == 0xffu) return;
-+	struct ugg_hal_del_idx_req req;
-+	bzero(&req, sizeof(req));
-+	req.hdr.msg_type = UGG_HAL_DELETE_BSS_REQ;
-+	req.hdr.len      = sizeof(req);
-+	req.index        = wf->bss_index;
-+	(void)ugg_hal_call(wf, &req, sizeof(req), UGG_HAL_DELETE_BSS_RSP, 2000);
++	/*
++	 * The firmware has only WCN36XX_HAL_NUM_BSSID (2) BSS slots and a
++	 * refused DELETE_BSS leaks the slot, which makes every following
++	 * CONFIG_BSS fail with status 5 (MEM_FAIL) for the rest of the boot.
++	 * Retry once (matches the OpenWrt wcn36xx workaround) and drop the
++	 * handle unconditionally afterwards.
++	 */
++	for (unsigned i = 0; i < 2u; i++) {
++		struct ugg_hal_del_idx_req req;
++		bzero(&req, sizeof(req));
++		req.hdr.msg_type = UGG_HAL_DELETE_BSS_REQ;
++		req.hdr.len      = sizeof(req);
++		req.index        = wf->bss_index;
++		uint32_t rlen = ugg_hal_call(wf, &req, sizeof(req), UGG_HAL_DELETE_BSS_RSP, 2000);
++		uint32_t st = ugg_hal_rsp_status(wf->hal_rx, rlen);
++		if (st == 0u) break;
++		printf("UGG WCNSS: DELETE_BSS(%u) try %u st=%u\n", wf->bss_index, i + 1u, st);
++		ugg_wcnss_sleep_ms(20);
++	}
 +	wf->bss_index = 0xffu;
 +}
 +
