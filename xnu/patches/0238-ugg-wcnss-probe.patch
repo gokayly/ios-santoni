@@ -48,7 +48,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,5340 @@
+@@ -0,0 +1,5354 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -2581,6 +2581,7 @@ new file mode 100644
 +		if (!logged_rx_enter && !is_low) {
 +			logged_rx_enter = true;
 +			printf("UGG WCNSS: first poll RX_H st=0x%08x\n", st);
++			santoni_log_flush_now();
 +		}
 +	}
 +	for (uint32_t iter = 0; iter < count; iter++) {
@@ -2606,8 +2607,17 @@ new file mode 100644
 +				logged_rx_pkt = true;
 +				printf("UGG WCNSS: first RX_%s pkt hoff=%u mlen=%u f0=0x%02x\n",
 +				    is_low ? "L" : "H", hoff, mlen, *(const uint8_t *)(bva + hoff));
++				santoni_log_flush_now();
 +			}
 +			ugg_wifi_rx_80211(wf, &bd, (const uint8_t *)(bva + hoff), mlen);
++			{
++				static bool logged_rx_ret;
++				if (!logged_rx_ret) {
++					logged_rx_ret = true;
++					printf("UGG WCNSS: first rx_80211 returned\n");
++					santoni_log_flush_now();
++				}
++			}
 +		}
 +
 +		/* Re-arm RX buffer & descriptor */
@@ -2636,15 +2646,16 @@ new file mode 100644
 +	if (first_poll) {
 +		logged_poll_steps = true;
 +		printf("UGG WCNSS: poll_all enter (first)\n");
++		santoni_log_flush_now();
 +	}
 +	ugg_dxe_reap_tx_ch(wf, false);
-+	if (first_poll) printf("UGG WCNSS: poll_all reapH done (first)\n");
++	if (first_poll) { printf("UGG WCNSS: poll_all reapH done (first)\n"); santoni_log_flush_now(); }
 +	ugg_dxe_reap_tx_ch(wf, true);
-+	if (first_poll) printf("UGG WCNSS: poll_all reapL done (first)\n");
++	if (first_poll) { printf("UGG WCNSS: poll_all reapL done (first)\n"); santoni_log_flush_now(); }
 +	uint32_t n = ugg_dxe_poll_rx_ch(wf, false);
-+	if (first_poll) printf("UGG WCNSS: poll_all rxH done n=%u (first)\n", n);
++	if (first_poll) { printf("UGG WCNSS: poll_all rxH done n=%u (first)\n", n); santoni_log_flush_now(); }
 +	n += ugg_dxe_poll_rx_ch(wf, true);
-+	if (first_poll) printf("UGG WCNSS: poll_all rxL done n=%u (first)\n", n);
++	if (first_poll) { printf("UGG WCNSS: poll_all rxL done n=%u (first)\n", n); santoni_log_flush_now(); }
 +	return n;
 +}
 +
@@ -4462,13 +4473,16 @@ new file mode 100644
 +					ugg_send_probe_req(wf, ch, wf->conf.ssid, wf->conf.ssid_len);
 +				}
 +			}
++			if (i == 0u && sent_burst2) { printf("UGG WCNSS: ch1 burst2 probes sent\n"); santoni_log_flush_now(); }
 +			uint32_t pn = ugg_dxe_poll_all(wf);
 +			if (i == 0u && ms == 0u) {
 +				printf("UGG WCNSS: ch1 first poll=%u beacons=%llu err=%llu\n",
 +				    pn, (unsigned long long)wf->cnt_beacons, (unsigned long long)wf->cnt_dxe_err);
++				santoni_log_flush_now();
 +			}
 +			ugg_wcnss_sleep_ms(3);
 +		}
++		if (i == 0u) { printf("UGG WCNSS: ch1 dwell done -> END_SCAN\n"); santoni_log_flush_now(); }
 +		(void)ugg_hal_end_scan(wf, ch);
 +		if (i == 0u) {
 +			printf("UGG WCNSS: END_SCAN ch1 done (aps=%u)\n", wf->num_aps);
