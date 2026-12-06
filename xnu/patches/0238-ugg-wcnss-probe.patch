@@ -48,7 +48,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,5400 @@
+@@ -0,0 +1,5510 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -363,6 +363,10 @@ new file mode 100644
 +#define UGG_RPM_RSC_CLKA        0x616b6c63u     /* "clka" */
 +#define UGG_RPM_KEY_SWEN        0x6e657773u     /* "swen" */
 +#define UGG_RPM_KEY_UV          0x00007675u     /* "uv\0\0" */
++#define UGG_RPM_KEY_MA          0x0000616du     /* "ma\0\0" */
++
++static bool ugg_fw_has_vht;
++static uint32_t ugg_fw_feat_caps[4];
 +
 +static vm_offset_t ugg_smem_va;
 +static vm_offset_t ugg_ipc_va;
@@ -759,13 +763,26 @@ new file mode 100644
 +}
 +
 +static bool
-+ugg_rpm_vote(uint32_t rsc, uint32_t rsc_id, uint32_t uv, bool has_uv, const char *label)
++ugg_rpm_vote(uint32_t rsc, uint32_t rsc_id, uint32_t uv, bool has_uv, uint32_t ma, const char *label)
 +{
 +	if (!ugg_rpm_open()) return false;
 +	uint32_t id = ++ugg_rpm_msg_id;
-+	uint32_t msg[13];
-+	uint32_t data_len = has_uv ? 24u : 12u;
-+	uint32_t msg_words = has_uv ? 13u : 10u;
++	uint32_t msg[16];
++	uint32_t off = 7u;
++	msg[off++] = UGG_RPM_KEY_SWEN;
++	msg[off++] = 4u;
++	msg[off++] = 1u;
++	if (has_uv) {
++		msg[off++] = UGG_RPM_KEY_UV;
++		msg[off++] = 4u;
++		msg[off++] = uv;
++	}
++	if (ma > 0u) {
++		msg[off++] = UGG_RPM_KEY_MA;
++		msg[off++] = 4u;
++		msg[off++] = ma;
++	}
++	uint32_t data_len = (off - 7u) * 4u;
 +	msg[0] = UGG_RPM_MSG_REQ;
 +	msg[1] = 20u + data_len;
 +	msg[2] = id;
@@ -773,15 +790,7 @@ new file mode 100644
 +	msg[4] = rsc;
 +	msg[5] = rsc_id;
 +	msg[6] = data_len;
-+	msg[7] = UGG_RPM_KEY_SWEN;
-+	msg[8] = 4u;
-+	msg[9] = 1u;
-+	if (has_uv) {
-+		msg[10] = UGG_RPM_KEY_UV;
-+		msg[11] = 4u;
-+		msg[12] = uv;
-+	}
-+	if (!ugg_smd_send_pkt(&ugg_rpm_ch, msg, msg_words * 4u, NULL, 0)) {
++	if (!ugg_smd_send_pkt(&ugg_rpm_ch, msg, off * 4u, NULL, 0)) {
 +		return false;
 +	}
 +	uint8_t resp[128];
@@ -805,8 +814,8 @@ new file mode 100644
 +		}
 +		ugg_wcnss_sleep_ms(10);
 +	}
-+	printf("UGG WCNSS: RPM %s (rsc=0x%08x id=%u uv=%u): %s [m0=%08x %08x %08x %08x]\n",
-+	    label, rsc, rsc_id, uv, (acked && !had_err) ? "OK" : (had_err ? "ERR" : "TIMEOUT"),
++	printf("UGG WCNSS: RPM %s (rsc=0x%08x id=%u uv=%u ma=%u): %s [m0=%08x %08x %08x %08x]\n",
++	    label, rsc, rsc_id, uv, ma, (acked && !had_err) ? "OK" : (had_err ? "ERR" : "TIMEOUT"),
 +	    w_rd32(ugg_msgram_va, 0), w_rd32(ugg_msgram_va, 4),
 +	    w_rd32(ugg_msgram_va, 8), w_rd32(ugg_msgram_va, 12));
 +	return acked && !had_err;
@@ -829,12 +838,17 @@ new file mode 100644
 +		    oldv[0], newv[0], oldv[1], newv[1], oldv[2], newv[2], oldv[3], newv[3], oldv[4], newv[4]);
 +	}
 +
-+	/* 2. Power WCN3680 Iris RF rails & rf_clk2 via RPM-SMD (ugg-pristine.dtb qcom,wcnss-wlan) */
-+	bool l5  = ugg_rpm_vote(UGG_RPM_RSC_LDOA, 5u,  1800000u, true,  "L5_vdddig");
-+	bool l7  = ugg_rpm_vote(UGG_RPM_RSC_LDOA, 7u,  1800000u, true,  "L7_vddxo");
-+	bool l9  = ugg_rpm_vote(UGG_RPM_RSC_LDOA, 9u,  3300000u, true,  "L9_vddpa");
-+	bool l19 = ugg_rpm_vote(UGG_RPM_RSC_LDOA, 19u, 1300000u, true,  "L19_vddrfa");
-+	bool clk = ugg_rpm_vote(UGG_RPM_RSC_CLKA, 5u,  0u,       false, "clka5_rf_clk2");
++	/* 2. Power Iris RF rails (voltage + HPM load current in mA) & rf_clk2 via RPM-SMD
++	 *    Exact values from ugg-pristine.dtb qcom,wcnss-wlan@0a000000:
++	 *      L5_vdddig  1.8V  10mA (0x2710 uA)
++	 *      L7_vddxo   1.8V  10mA (0x2710 uA)
++	 *      L9_vddpa   3.3V 515mA (0x7dbb8 uA -> HPM required for 2.4GHz TX PA!)
++	 *      L19_vddrfa 1.3V 100mA (0x186a0 uA) */
++	bool l5  = ugg_rpm_vote(UGG_RPM_RSC_LDOA, 5u,  1800000u, true,   10u, "L5_vdddig");
++	bool l7  = ugg_rpm_vote(UGG_RPM_RSC_LDOA, 7u,  1800000u, true,   10u, "L7_vddxo");
++	bool l9  = ugg_rpm_vote(UGG_RPM_RSC_LDOA, 9u,  3300000u, true,  515u, "L9_vddpa");
++	bool l19 = ugg_rpm_vote(UGG_RPM_RSC_LDOA, 19u, 1300000u, true,  100u, "L19_vddrfa");
++	bool clk = ugg_rpm_vote(UGG_RPM_RSC_CLKA, 5u,  0u,       false,   0u, "clka5_rf_clk2");
 +	printf("UGG WCNSS: Iris RF power summary L5=%u L7=%u L9=%u L19=%u rf_clk2=%u\n",
 +	    l5 ? 1u : 0u, l7 ? 1u : 0u, l9 ? 1u : 0u, l19 ? 1u : 0u, clk ? 1u : 0u);
 +	ugg_wcnss_sleep_ms(20);
@@ -1706,8 +1720,59 @@ new file mode 100644
 +_Static_assert(offsetof(struct ugg_hal_config_bss_params_v1, sta) == 356, "bss.sta");
 +_Static_assert(offsetof(struct ugg_hal_config_bss_params_v1, vht_capable) == 472, "bss.vht");
 +
++/* Non-WCN3680 (WCN3620/3660 802.11b/g/n) production config table
++ * (exact match to Linux wcn36xx/smd.c wcn36xx_cfg_vals[], 45 entries). */
++struct ugg_cfg_kv { uint16_t id; uint32_t val; };
++static const struct ugg_cfg_kv ugg_wcn36xx_cfgs[] = {
++	{   1u, 0x00000001u }, /* CURRENT_TX_ANTENNA = 1 */
++	{   2u, 0x00000001u }, /* CURRENT_RX_ANTENNA = 1 */
++	{   3u, 0x00000000u }, /* LOW_GAIN_OVERRIDE = 0 */
++	{   4u, 0x00000311u }, /* POWER_STATE_PER_CHAIN = 785 */
++	{   5u, 0x00000005u }, /* CAL_PERIOD = 5 */
++	{   6u, 0x00000001u }, /* CAL_CONTROL = 1 */
++	{   7u, 0x00000000u }, /* PROXIMITY = 0 */
++	{   8u, 0x00000003u }, /* NETWORK_DENSITY = 3 */
++	{   9u, 0x00001770u }, /* MAX_MEDIUM_TIME = 6000 */
++	{  10u, 0x00000040u }, /* MAX_MPDUS_IN_AMPDU = 64 */
++	{  11u, 0x0000092bu }, /* RTS_THRESHOLD = 2347 */
++	{  12u, 0x0000000fu }, /* SHORT_RETRY_LIMIT = 15 */
++	{  13u, 0x0000000fu }, /* LONG_RETRY_LIMIT = 15 */
++	{  14u, 0x00001f40u }, /* FRAGMENTATION_THRESHOLD = 8000 */
++	{  15u, 0x00000005u }, /* DYNAMIC_THRESHOLD_ZERO = 5 */
++	{  16u, 0x0000000au }, /* DYNAMIC_THRESHOLD_ONE = 10 */
++	{  17u, 0x0000000fu }, /* DYNAMIC_THRESHOLD_TWO = 15 */
++	{  18u, 0x00000000u }, /* FIXED_RATE = 0 */
++	{  19u, 0x00000004u }, /* RETRYRATE_POLICY = 4 */
++	{  20u, 0x00000000u }, /* RETRYRATE_SECONDARY = 0 */
++	{  21u, 0x00000000u }, /* RETRYRATE_TERTIARY = 0 */
++	{  22u, 0x00000005u }, /* FORCE_POLICY_PROTECTION = 5 */
++	{  23u, 0x00000001u }, /* FIXED_RATE_MULTICAST_24GHZ = 1 */
++	{  24u, 0x00000005u }, /* FIXED_RATE_MULTICAST_5GHZ = 5 */
++	{  26u, 0x00000005u }, /* DEFAULT_RATE_INDEX_5GHZ = 5 */
++	{  27u, 0x00000028u }, /* MAX_BA_SESSIONS = 40 */
++	{  28u, 0x000000c8u }, /* PS_DATA_INACTIVITY_TIMEOUT = 200 */
++	{  29u, 0x00000001u }, /* PS_ENABLE_BCN_FILTER = 1 */
++	{  30u, 0x00000001u }, /* PS_ENABLE_RSSI_MONITOR = 1 */
++	{  31u, 0x00000014u }, /* NUM_BEACON_PER_RSSI_AVERAGE = 20 */
++	{  32u, 0x0000000au }, /* STATS_PERIOD = 10 */
++	{  33u, 0x00007530u }, /* CFP_MAX_DURATION = 30000 */
++	{  34u, 0x00000000u }, /* FRAME_TRANS_ENABLED = 0 */
++	{  40u, 0x00000080u }, /* BA_THRESHOLD_HIGH = 128 */
++	{  41u, 0x00000a00u }, /* MAX_BA_BUFFERS = 2560 */
++	{  57u, 0x00000000u }, /* DYNAMIC_PS_POLL_VALUE = 0 */
++	{  64u, 0x00000001u }, /* TX_PWR_CTRL_ENABLE = 1 */
++	{  75u, 0x00000001u }, /* ENABLE_CLOSE_LOOP = 1 */
++	{  99u, 0x00000000u }, /* ENABLE_LPWR_IMG_TRANSITION = 0 */
++	{  87u, 0x0001d4c0u }, /* BTC_STATIC_LEN_LE_BT = 120000 */
++	{  91u, 0x00007530u }, /* BTC_STATIC_LEN_LE_WLAN = 30000 */
++	{  98u, 0x0000000au }, /* MAX_ASSOC_LIMIT = 10 */
++	{ 100u, 0x00000000u }, /* ENABLE_MCC_ADAPTIVE_SCHEDULER = 0 */
++	{ 210u, 0x00000085u }, /* ENABLE_DYNAMIC_RA_START_RATE = 133 (MCS 5) */
++	{ 215u, 0x000003e8u }, /* LINK_FAIL_TX_CNT = 1000 */
++};
++
 +/* WCN3680 production configuration table (exact match to Linux wcn36xx/smd.c wcn3680_cfg_vals[]) */
-+static const struct { uint16_t id; uint32_t val; } ugg_wcn3680_cfgs[] = {
++static const struct ugg_cfg_kv ugg_wcn3680_cfgs[] = {
 +	{   1u, 0x00000001u }, /* CURRENT_TX_ANTENNA = 1 */
 +	{   2u, 0x00000001u }, /* CURRENT_RX_ANTENNA = 1 */
 +	{   3u, 0x00000000u }, /* LOW_GAIN_OVERRIDE = 0 */
@@ -2182,6 +2247,8 @@ new file mode 100644
 +	bool     txh_busy[UGG_DXE_TXH_NUM / 2u];
 +
 +	/* HAL state */
++	bool     has_vht;
++	uint32_t last_scan_ticks;
 +	uint8_t  self_mac[6];
 +	uint8_t  self_sta_index;
 +	uint8_t  self_dpu_desc_index;
@@ -2402,11 +2469,13 @@ new file mode 100644
 +	w_wr32(wf->dxe, UGG_DXE_TX_LOW_OFF + UGG_DXE_CH_NEXT_DESC_OFF,
 +	    ugg_dxe_slot_pa(wf, UGG_DMA_TXL_DESC_OFF, 0));
 +	w_wr32(wf->dxe, UGG_DXE_TX_LOW_OFF + UGG_DXE_CH_DEST_ADDR_OFF, wf->wq_tx);
++	(void)w_rd32(wf->dxe, UGG_DXE_REG_CH_EN);
 +
 +	/* Program TX_H (ch4) */
 +	w_wr32(wf->dxe, UGG_DXE_TX_HIGH_OFF + UGG_DXE_CH_NEXT_DESC_OFF,
 +	    ugg_dxe_slot_pa(wf, UGG_DMA_TXH_DESC_OFF, 0));
 +	w_wr32(wf->dxe, UGG_DXE_TX_HIGH_OFF + UGG_DXE_CH_DEST_ADDR_OFF, wf->wq_tx);
++	(void)w_rd32(wf->dxe, UGG_DXE_REG_CH_EN);
 +
 +	/* Program & arm RX_L (ch1) */
 +	uint32_t rxl_dst = ugg_dxe_slot(wf, UGG_DMA_RXL_DESC_OFF, 0)->d.dst_addr_l;
@@ -2474,6 +2543,14 @@ new file mode 100644
 +		ugg_dma_sync((vm_offset_t)s_bd, 64u);
 +		ugg_dma_sync((vm_offset_t)s_skb, 64u);
 +		if ((s_bd->d.ctrl & UGG_DXE_CTRL_VLD) || (s_skb->d.ctrl & UGG_DXE_CTRL_VLD)) break;
++		{
++			static bool logged_tx_reaped;
++			if (!logged_tx_reaped) {
++				logged_tx_reaped = true;
++				printf("UGG WCNSS: first TX_%s reaped OK pair=%u st=0x%08x\n",
++				    is_low ? "L" : "H", pair, st);
++			}
++		}
 +		busy[pair] = false;
 +		(*tail)++;
 +	}
@@ -2485,7 +2562,7 @@ new file mode 100644
 +{
 +	if (wf == NULL || wf->dxe == 0 || len < 24u || len > UGG_TX_BUF_STRIDE) return false;
 +	bool is_low = is_data;
-+	ugg_crumb(31u);
++	if (ugg_dbg_flags() & 64) ugg_crumb(31u);
 +	if (ugg_dbg_flags() & 32) return true;
 +	ugg_dxe_reap_tx_ch(wf, is_low);
 +
@@ -2524,7 +2601,7 @@ new file mode 100644
 +	} else {
 +		bd.sta_index    = wf->self_sta_index;
 +		bd.dpu_desc_idx = wf->self_dpu_desc_index;
-+		bd.dpu_sign     = wf->self_dpu_sign;
++		bd.dpu_sign     = 0u; /* Linux wcn36xx_set_tx_mgmt leaves dpu_sign=0 */
 +		bd.dpu_ne       = 1u;
 +		bd.bd_rate      = (wf->oper_chan > 14u) ? 3u : 2u; /* CTRL(5G) or MGMT(2.4G) */
 +		if (bcast) {
@@ -2582,7 +2659,7 @@ new file mode 100644
 +	    is_low ? (UGG_DXE_TX_LOW_OFF + UGG_DXE_CH_CTRL_OFF) : (UGG_DXE_TX_HIGH_OFF + UGG_DXE_CH_CTRL_OFF),
 +	    is_low ? UGG_DXE_DEF_CTL_TX_L : UGG_DXE_DEF_CTL_TX_H);
 +	}
-+	ugg_crumb(30u);
++	if (ugg_dbg_flags() & 64) ugg_crumb(30u);
 +	{
 +		static bool logged_first_tx;
 +		if (!logged_first_tx) {
@@ -2626,8 +2703,7 @@ new file mode 100644
 +		if (!logged_rx_enter && !is_low) {
 +			logged_rx_enter = true;
 +			printf("UGG WCNSS: first poll RX_H st=0x%08x\n", st);
-+			santoni_log_flush_now();
-+			ugg_crumb(13u);
++			if (ugg_dbg_flags() & 64) { santoni_log_flush_now(); ugg_crumb(13u); }
 +		}
 +	}
 +	for (uint32_t iter = 0; iter < count; iter++) {
@@ -2692,17 +2768,16 @@ new file mode 100644
 +	if (first_poll) {
 +		logged_poll_steps = true;
 +		printf("UGG WCNSS: poll_all enter (first)\n");
-+		santoni_log_flush_now();
-+		ugg_crumb(10u);
++		if (ugg_dbg_flags() & 64) { santoni_log_flush_now(); ugg_crumb(10u); }
 +	}
 +	ugg_dxe_reap_tx_ch(wf, false);
-+	if (first_poll) { printf("UGG WCNSS: poll_all reapH done (first)\n"); santoni_log_flush_now(); ugg_crumb(11u); }
++	if (first_poll && (ugg_dbg_flags() & 64)) { printf("UGG WCNSS: poll_all reapH done (first)\n"); santoni_log_flush_now(); ugg_crumb(11u); }
 +	ugg_dxe_reap_tx_ch(wf, true);
-+	if (first_poll) { printf("UGG WCNSS: poll_all reapL done (first)\n"); santoni_log_flush_now(); ugg_crumb(12u); }
++	if (first_poll && (ugg_dbg_flags() & 64)) { printf("UGG WCNSS: poll_all reapL done (first)\n"); santoni_log_flush_now(); ugg_crumb(12u); }
 +	uint32_t n = ugg_dxe_poll_rx_ch(wf, false);
-+	if (first_poll) { printf("UGG WCNSS: poll_all rxH done n=%u (first)\n", n); santoni_log_flush_now(); ugg_crumb(14u); }
++	if (first_poll && (ugg_dbg_flags() & 64)) { printf("UGG WCNSS: poll_all rxH done n=%u (first)\n", n); santoni_log_flush_now(); ugg_crumb(14u); }
 +	n += ugg_dxe_poll_rx_ch(wf, true);
-+	if (first_poll) { printf("UGG WCNSS: poll_all rxL done n=%u (first)\n", n); santoni_log_flush_now(); ugg_crumb(15u); }
++	if (first_poll && (ugg_dbg_flags() & 64)) { printf("UGG WCNSS: poll_all rxL done n=%u (first)\n", n); santoni_log_flush_now(); ugg_crumb(15u); }
 +	return n;
 +}
 +
@@ -2779,6 +2854,13 @@ new file mode 100644
 +	req.hdr.msg_type = UGG_HAL_INIT_SCAN_REQ;
 +	req.hdr.len      = sizeof(req);
 +	req.mode         = 2u; /* HAL_SYS_MODE_SCAN */
++	if (wf->bss_index != 0xffu) {
++		/* Match Linux wcn36xx_smd_init_scan(): notify AP with null DATA */
++		req.frame_type       = 2u;
++		req.notify           = 1u;
++		req.bss_index[0]     = wf->bss_index;
++		req.active_bss_count = 1u;
++	}
 +	uint32_t rlen = ugg_hal_call(wf, &req, sizeof(req), UGG_HAL_INIT_SCAN_RSP, 3000);
 +	return ugg_hal_rsp_status(wf->hal_rx, rlen) == 0u;
 +}
@@ -2904,21 +2986,13 @@ new file mode 100644
 +		memcpy(s->supported_rates.ofdm_rates, ofdm, sizeof(ofdm));
 +	} else {
 +		/*
-+		 * Exact Linux pre-association defaults for WCN3680 (Iris).
-+		 * wcn36xx_smd_set_sta_params(sta == NULL) fills the legacy
-+		 * tables via wcn36xx_set_default_rates(), the v1 conversion
-+		 * copies them, and wcn36xx_set_default_rates_v1() then forces
-+		 * op_rate_mode = STA_11ac and the VHT MCS maps to 0_9 (0).
-+		 * The firmware sizes internal rate tables from these fields
-+		 * while allocating the BSS; leaving them zero (as we did
-+		 * before) makes CONFIG_BSS return MEM_FAIL (status 5).
++		 * Exact Linux pre-association defaults:
++		 *   WCN3680 (DOT11AC=1): op_rate_mode=STA_11ac, vht_capable=1, ldpc_bf_flags=0x09
++		 *   WCN3620/non-VHT (DOT11AC=0): op_rate_mode=STA_11n, vht_capable=0, ldpc_bf_flags=0
 +		 */
-+		s->supported_rates.op_rate_mode = 7u; /* STA_11ac */
 +		memcpy(s->supported_rates.dsss_rates, dsss, sizeof(dsss));
 +		memcpy(s->supported_rates.ofdm_rates, ofdm, sizeof(ofdm));
 +		s->supported_rates.supported_mcs_set[0] = 0xFFu;
-+		s->supported_rates.vht_rx_mcs_map  = 0u; /* VHT_MCS_SUPPORT_0_9 */
-+		s->supported_rates.vht_tx_mcs_map  = 0u; /* VHT_MCS_SUPPORT_0_9 */
 +		s->ht_capable           = 1u;
 +		s->tx_channel_width_set = 1u;
 +		s->lsig_txop_protection = 1u;
@@ -2930,10 +3004,19 @@ new file mode 100644
 +		s->green_field_capable  = 1u;
 +		s->delayed_ba_support   = 0u;
 +		s->dsss_cck_mode_40mhz  = 1u;
-+		/* bit0 ht_ldpc_enabled, bit3 vht_tx_mu_beamformee_capable */
-+		s->ldpc_bf_flags        = 0x09u;
-+		s->vht_capable          = 1u;
-+		s->vht_tx_channel_width_set = 0u;
++		if (wf->has_vht) {
++			s->supported_rates.op_rate_mode = 7u; /* STA_11ac */
++			s->supported_rates.vht_rx_mcs_map  = 0u; /* VHT_MCS_SUPPORT_0_9 */
++			s->supported_rates.vht_tx_mcs_map  = 0u; /* VHT_MCS_SUPPORT_0_9 */
++			s->ldpc_bf_flags        = 0x09u;
++			s->vht_capable          = 1u;
++			s->vht_tx_channel_width_set = 0u;
++		} else {
++			s->supported_rates.op_rate_mode = 6u; /* STA_11n */
++			s->ldpc_bf_flags        = 0x00u;
++			s->vht_capable          = 0u;
++			s->vht_tx_channel_width_set = 0u;
++		}
 +	}
 +}
 +
@@ -2942,9 +3025,12 @@ new file mode 100644
 +{
 +	struct ugg_hal_config_bss_req_v1 *req = (struct ugg_hal_config_bss_req_v1 *)wf->hal_tx;
 +	bzero(req, sizeof(*req));
++	/* Linux wcn36xx_smd_config_bss_v1(): non-WCN3680 (DOT11AC=0) uses msg_version=0
++	 * and trims trailing 12 VHT bytes (WCN36XX_DIFF_BSS_PARAMS_V1_NOVHT = 12). */
++	uint32_t req_len     = wf->has_vht ? (uint32_t)sizeof(*req) : ((uint32_t)sizeof(*req) - 12u);
 +	req->hdr.msg_type    = UGG_HAL_CONFIG_BSS_REQ;
-+	req->hdr.msg_version = 1u; /* WCN3680 v1 */
-+	req->hdr.len         = sizeof(*req);
++	req->hdr.msg_version = wf->has_vht ? 1u : 0u;
++	req->hdr.len         = req_len;
 +
 +	struct ugg_hal_config_bss_params_v1 *b = &req->bss;
 +	memcpy(b->bssid, wf->ap_bssid, 6);
@@ -2967,36 +3053,26 @@ new file mode 100644
 +	b->beacon_interval           = wf->ap_bintval ? wf->ap_bintval : 100u;
 +	b->dtim_period               = wf->ap_dtim ? wf->ap_dtim : 1u;
 +	b->oper_channel              = wf->ap_chan;
-+	/*
-+	 * vif_priv->ssid is only populated for AP/IBSS in Linux; mac80211 never
-+	 * emits BSS_CHANGED_SSID for a managed station.  A non-empty SSID here
-+	 * makes the firmware reserve AP-side resources and CONFIG_BSS fails
-+	 * with MEM_FAIL (status 5), so keep it empty exactly like Linux.
-+	 */
 +	b->ssid_len                  = 0u;
 +	b->action                    = update ? 1u : 0u;
 +	b->wcn36xx_hal_persona       = 0u; /* STA_MODE */
 +	b->max_tx_power              = 25;
 +	ugg_hal_fill_sta_v1(wf, &b->sta, has_peer, enc_type);
 +
-+	uint32_t rlen = ugg_hal_call(wf, req, sizeof(*req), UGG_HAL_CONFIG_BSS_RSP, 3000);
++	uint32_t rlen = ugg_hal_call(wf, req, req_len, UGG_HAL_CONFIG_BSS_RSP, 3000);
 +	if (rlen < sizeof(struct ugg_hal_config_bss_rsp)) {
-+		printf("UGG WCNSS: CONFIG_BSS_V1(upd=%u) timeout (len=%u)\n", update ? 1u : 0u, rlen);
++		printf("UGG WCNSS: CONFIG_BSS(upd=%u ver=%u len=%u) timeout (rlen=%u)\n",
++		    update ? 1u : 0u, req->hdr.msg_version, req_len, rlen);
 +		return false;
 +	}
 +	struct ugg_hal_config_bss_rsp rsp;
 +	memcpy(&rsp, wf->hal_rx, sizeof(rsp));
 +	if (rsp.status != 0u) {
-+		printf("UGG WCNSS: CONFIG_BSS_V1(upd=%u) err=%u (rsp type=%u len=%u req_len=%u nw=%u ssid=%u peer=%u ht=%u vht=%u mcs0=%02x)\n",
-+		    update ? 1u : 0u, rsp.status, rsp.hdr.msg_type, (unsigned)rlen, (unsigned)sizeof(*req),
-+		    (unsigned)b->nw_type, (unsigned)b->ssid_len, has_peer ? 1u : 0u,
++		printf("UGG WCNSS: CONFIG_BSS(upd=%u ver=%u) err=%u (rsp type=%u len=%u req_len=%u nw=%u peer=%u ht=%u vht=%u mcs0=%02x)\n",
++		    update ? 1u : 0u, req->hdr.msg_version, rsp.status, rsp.hdr.msg_type, (unsigned)rlen, (unsigned)req_len,
++		    (unsigned)b->nw_type, has_peer ? 1u : 0u,
 +		    (unsigned)b->sta.ht_capable, (unsigned)b->sta.vht_capable,
 +		    (unsigned)b->sta.supported_rates.supported_mcs_set[0]);
-+		/*
-+		 * The firmware has only two BSS slots.  If it allocated one and
-+		 * then failed, keep the handle so the fail path can DELETE_BSS it
-+		 * instead of leaking the slot forever.
-+		 */
 +		if (rsp.bss_index < 2u) {
 +			wf->bss_index = rsp.bss_index;
 +		}
@@ -3006,8 +3082,8 @@ new file mode 100644
 +	wf->bss_sta_index      = rsp.bss_sta_index;
 +	wf->bss_dpu_desc_index = rsp.dpu_desc_index;
 +	wf->ucast_dpu_sign     = rsp.ucast_dpu_signature;
-+	printf("UGG WCNSS: CONFIG_BSS_V1(upd=%u enc=%u) OK bss_idx=%u bss_sta=%u dpu=%u sig=%u\n",
-+	    update ? 1u : 0u, enc_type, wf->bss_index, wf->bss_sta_index,
++	printf("UGG WCNSS: CONFIG_BSS(upd=%u ver=%u enc=%u) OK bss_idx=%u bss_sta=%u dpu=%u sig=%u\n",
++	    update ? 1u : 0u, req->hdr.msg_version, enc_type, wf->bss_index, wf->bss_sta_index,
 +	    wf->bss_dpu_desc_index, wf->ucast_dpu_sign);
 +	return true;
 +}
@@ -3017,25 +3093,29 @@ new file mode 100644
 +{
 +	struct ugg_hal_config_sta_req_v1 *req = (struct ugg_hal_config_sta_req_v1 *)wf->hal_tx;
 +	bzero(req, sizeof(*req));
++	/* Linux wcn36xx_smd_config_sta_v1(): non-WCN3680 trims trailing 10 VHT bytes */
++	uint32_t req_len     = wf->has_vht ? (uint32_t)sizeof(*req) : ((uint32_t)sizeof(*req) - 10u);
 +	req->hdr.msg_type    = UGG_HAL_CONFIG_STA_REQ;
-+	req->hdr.msg_version = 1u; /* WCN3680 v1 */
-+	req->hdr.len         = sizeof(*req);
++	req->hdr.msg_version = wf->has_vht ? 1u : 0u;
++	req->hdr.len         = req_len;
 +	ugg_hal_fill_sta_v1(wf, &req->sta, true, enc_type);
 +
-+	uint32_t rlen = ugg_hal_call(wf, req, sizeof(*req), UGG_HAL_CONFIG_STA_RSP, 3000);
++	uint32_t rlen = ugg_hal_call(wf, req, req_len, UGG_HAL_CONFIG_STA_RSP, 3000);
 +	if (rlen < sizeof(struct ugg_hal_config_sta_rsp)) {
-+		printf("UGG WCNSS: CONFIG_STA_V1 timeout (len=%u)\n", rlen);
++		printf("UGG WCNSS: CONFIG_STA(ver=%u len=%u) timeout (rlen=%u)\n",
++		    req->hdr.msg_version, req_len, rlen);
 +		return false;
 +	}
 +	struct ugg_hal_config_sta_rsp rsp;
 +	memcpy(&rsp, wf->hal_rx, sizeof(rsp));
 +	if (rsp.status != 0u) {
-+		printf("UGG WCNSS: CONFIG_STA_V1 err=%u\n", rsp.status);
++		printf("UGG WCNSS: CONFIG_STA(ver=%u len=%u) err=%u\n",
++		    req->hdr.msg_version, req_len, rsp.status);
 +		return false;
 +	}
 +	wf->ucast_dpu_sign = rsp.uc_ucast_sig;
-+	printf("UGG WCNSS: CONFIG_STA_V1(enc=%u) OK sta_idx=%u bss_idx=%u dpu=%u sig=%u\n",
-+	    enc_type, rsp.sta_index, rsp.bssid_index, rsp.dpu_index, rsp.uc_ucast_sig);
++	printf("UGG WCNSS: CONFIG_STA(ver=%u enc=%u) OK sta_idx=%u bss_idx=%u dpu=%u sig=%u\n",
++	    req->hdr.msg_version, enc_type, rsp.sta_index, rsp.bssid_index, rsp.dpu_index, rsp.uc_ucast_sig);
 +	return true;
 +}
 +
@@ -3723,6 +3803,31 @@ new file mode 100644
 +	(void)kev_post_msg(&msg);
 +}
 +
++/* Notify configd / IPConfiguration of BSD en0 link state transitions so
++ * SystemConfiguration starts DHCPv4 & publishes Global DNS for mDNSResponder/Safari. */
++static void
++ugg_wifi_post_dl_link(bool up)
++{
++	struct {
++		uint32_t if_family;
++		uint32_t if_unit;
++		char     if_name[IFNAMSIZ];
++	} ned;
++	bzero(&ned, sizeof(ned));
++	ned.if_family = IFNET_FAMILY_ETHERNET;
++	ned.if_unit   = 0u;
++	snprintf(ned.if_name, sizeof(ned.if_name), "en");
++	struct kev_msg msg;
++	bzero(&msg, sizeof(msg));
++	msg.vendor_code       = 1u; /* KEV_VENDOR_APPLE */
++	msg.kev_class         = 1u; /* KEV_NETWORK_CLASS */
++	msg.kev_subclass      = 2u; /* KEV_DL_SUBCLASS */
++	msg.event_code        = up ? 13u /* KEV_DL_LINK_ON */ : 12u /* KEV_DL_LINK_OFF */;
++	msg.dv[0].data_ptr    = &ned;
++	msg.dv[0].data_length = sizeof(ned);
++	(void)kev_post_msg(&msg);
++}
++
 +static bool
 +ugg_nonzero_mac(const uint8_t m[6])
 +{
@@ -3901,11 +4006,12 @@ new file mode 100644
 +		static const uint8_t chs[21] = {
 +			1,2,3,4,5,6,7,8,9,10,11,12,13,36,40,44,48,149,153,157,161
 +		};
-+		uint32_t need = 8u + 21u * 12u;
++		uint32_t cnt = wf->has_vht ? 21u : 13u;
++		uint32_t need = 8u + cnt * 12u;
 +		if (uptr == USER_ADDR_NULL || maxl < 8u) return EINVAL;
 +		lck_mtx_lock(wf->ioctl_lock);
 +		bzero(buf, need);
-+		uint32_t ver = 1u, cnt = 21u;
++		uint32_t ver = 1u;
 +		memcpy(buf, &ver, 4); memcpy(buf + 4, &cnt, 4);
 +		for (uint32_t i = 0; i < cnt; i++) {
 +			uint32_t c = chs[i], fl = (c <= 14u) ? 0x0au : 0x12u;
@@ -3920,7 +4026,7 @@ new file mode 100644
 +		return err;
 +	}
 +	case 43u: case 44u: case 51u: { /* DRIVER_VERSION, HARDWARE_VERSION, COUNTRY_CODE */
-+		const char *s = (t == 51u) ? "US" : (t == 44u) ? "WCN3680" : "wcn3680-ugg";
++		const char *s = (t == 51u) ? "US" : (t == 44u) ? (wf->has_vht ? "WCN3680" : "WCN3620") : "wcn36xx-ugg";
 +		if (uptr == USER_ADDR_NULL || maxl < 12u) return EINVAL;
 +		uint32_t slen = (uint32_t)strlen(s);
 +		uint32_t cp = (maxl < 128u) ? maxl : 128u;
@@ -4099,7 +4205,7 @@ new file mode 100644
 +		ifmr->ifm_current = IFM_IEEE80211 | IFM_AUTO;
 +		ifmr->ifm_active  = IFM_IEEE80211 | IFM_AUTO;
 +		ifmr->ifm_mask    = 0;
-+		ifmr->ifm_status  = IFM_AVALID | ((ugg_wf != NULL && ugg_wf->power_on) ? IFM_ACTIVE : 0);
++		ifmr->ifm_status  = IFM_AVALID | ((ugg_wf != NULL && ugg_wf->state == UGG_STA_UP) ? IFM_ACTIVE : 0);
 +		if (ifmr->ifm_count == 0) ifmr->ifm_count = 1;
 +		ret = 0;
 +		goto out;
@@ -4468,18 +4574,18 @@ new file mode 100644
 +		1, 6, 11, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13,
 +		36, 40, 44, 48, 149, 153, 157, 161
 +	};
++	unsigned n_chans = wf->has_vht ? (unsigned)sizeof(chans) : 13u;
++	int passive = 0;
++	(void)PE_parse_boot_argn("uggwcnss_passive", &passive, sizeof(passive));
 +	wf->scanning = true;
 +	wf->num_aps = 0;
-+	printf("UGG WCNSS: scan enter -> INIT_SCAN\n");
-+	santoni_log_flush_now();
++	printf("UGG WCNSS: scan enter (%u ch, passive=%d) -> INIT_SCAN\n", n_chans, passive);
 +	if (!ugg_hal_init_scan(wf)) {
 +		wf->scanning = false;
 +		printf("UGG WCNSS: INIT_SCAN failed\n");
 +		return;
 +	}
-+	printf("UGG WCNSS: INIT_SCAN OK\n");
-+	santoni_log_flush_now();
-+	for (unsigned i = 0; i < sizeof(chans); i++) {
++	for (unsigned i = 0; i < n_chans; i++) {
 +		uint8_t ch = chans[i];
 +		bool pri = (ch == 1u || ch == 6u || ch == 11u ||
 +		    ch == 36u || ch == 40u || ch == 44u || ch == 48u ||
@@ -4487,17 +4593,7 @@ new file mode 100644
 +		unsigned dwell_ms = pri ? 111u : 81u;
 +		bool sent_burst2 = false;
 +		wf->oper_chan = ch;
-+		if (i == 0u) {
-+			printf("UGG WCNSS: START_SCAN ch=%u\n", ch);
-+			santoni_log_flush_now();
-+		}
 +		if (!ugg_hal_start_scan(wf, ch)) continue;
-+		int passive = 0;
-+		(void)PE_parse_boot_argn("uggwcnss_passive", &passive, sizeof(passive));
-+		if (i == 0u) {
-+			printf("UGG WCNSS: START_SCAN OK passive=%d -> probe\n", passive);
-+			santoni_log_flush_now();
-+		}
 +		if (!passive) {
 +			ugg_send_probe_req(wf, ch, NULL, 0);
 +			if (dir_len > 0u && dir_ssid != NULL) {
@@ -4507,8 +4603,8 @@ new file mode 100644
 +			}
 +		}
 +		if (i == 0u) {
-+			printf("UGG WCNSS: ch1 probes done -> poll\n");
-+			santoni_log_flush_now();
++			printf("UGG WCNSS: ch1 probes done (passive=%d txh=%llu) -> poll\n",
++			    passive, (unsigned long long)wf->cnt_txh);
 +		}
 +		for (unsigned ms = 0; ms < dwell_ms; ms += 3u) {
 +			if (!passive && pri && !sent_burst2 && ms >= 33u) {
@@ -4519,32 +4615,21 @@ new file mode 100644
 +				} else if (wf->conf.valid && wf->conf.ssid_len > 0u) {
 +					ugg_send_probe_req(wf, ch, wf->conf.ssid, wf->conf.ssid_len);
 +				}
++				if (i == 0u) printf("UGG WCNSS: ch1 burst2 probes sent\n");
 +			}
-+			if (i == 0u && sent_burst2) { printf("UGG WCNSS: ch1 burst2 probes sent\n"); santoni_log_flush_now(); }
-+			uint32_t pn = ugg_dxe_poll_all(wf);
-+			if (i == 0u && ms == 0u) {
-+				printf("UGG WCNSS: ch1 first poll=%u beacons=%llu err=%llu\n",
-+				    pn, (unsigned long long)wf->cnt_beacons, (unsigned long long)wf->cnt_dxe_err);
-+				santoni_log_flush_now();
-+			}
++			(void)ugg_dxe_poll_all(wf);
 +			ugg_wcnss_sleep_ms(3);
 +		}
-+		if (i == 0u) { printf("UGG WCNSS: ch1 dwell done -> END_SCAN\n"); santoni_log_flush_now(); ugg_crumb(40u); }
 +		(void)ugg_hal_end_scan(wf, ch);
-+		if (i == 0u) {
-+			printf("UGG WCNSS: END_SCAN ch1 done (aps=%u)\n", wf->num_aps);
-+			santoni_log_flush_now();
-+		}
 +	}
-+	printf("UGG WCNSS: FINISH_SCAN\n");
-+	santoni_log_flush_now();
-+	(void)ugg_hal_finish_scan(wf, 1u);
-+	wf->oper_chan = 1u;
++	uint8_t restore_ch = (wf->state == UGG_STA_UP && wf->ap_chan != 0u) ? wf->ap_chan : 1u;
++	(void)ugg_hal_finish_scan(wf, restore_ch);
++	wf->oper_chan = restore_ch;
 +	wf->scanning = false;
 +
 +	if (wf->ioctl_lock != NULL) lck_mtx_lock(wf->ioctl_lock);
-+	wf->cached_num_aps = wf->num_aps;
 +	if (wf->num_aps > 0u) {
++		wf->cached_num_aps = wf->num_aps;
 +		memcpy(wf->cached_aps, wf->aps, wf->num_aps * sizeof(wf->aps[0]));
 +	}
 +	wf->scan_cursor = 0u;
@@ -4635,6 +4720,7 @@ new file mode 100644
 +	wf->dhcp_ticks = 0;
 +	if (wf->ifp != NULL) {
 +		ifnet_set_flags(wf->ifp, 0, IFF_RUNNING);
++		ugg_wifi_post_dl_link(false);
 +	}
 +	uint8_t ld[32]; bzero(ld, sizeof(ld));
 +	ugg_wifi_post_kev(2u, NULL, 0u);
@@ -4716,17 +4802,18 @@ new file mode 100644
 +	wf->eapol_auth_err = false;
 +	wf->msg1_cnt       = 0;
 +
-+	/* Exact Linux wcn36xx pre-assoc HAL setup */
++	/* Exact Linux wcn36xx pre-assoc HAL setup (main.c:830-835) */
 +	if (!ugg_hal_switch_channel(wf, wf->ap_chan)) {
 +		printf("UGG WCNSS: SWITCH_CHANNEL(%u) failed\n", wf->ap_chan);
 +		return false;
 +	}
++	(void)ugg_hal_set_link_st(wf, wf->ap_bssid, UGG_HAL_LINK_PREASSOC);
 +	if (!ugg_hal_join(wf, wf->ap_bssid, wf->ap_chan)) {
 +		printf("UGG WCNSS: HAL_JOIN failed\n");
-+		return false;
++		goto fail;
 +	}
 +	if (!ugg_hal_config_bss_v1(wf, false, false, UGG_HAL_ED_NONE)) {
-+		return false;
++		goto fail;
 +	}
 +
 +	/* 1. 802.11 Open System Authentication */
@@ -4803,6 +4890,7 @@ new file mode 100644
 +	} else {
 +		ifnet_set_flags(wf->ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
 +	}
++	ugg_wifi_post_dl_link(true);
 +	uint8_t kev_ld[32]; bzero(kev_ld, sizeof(kev_ld));
 +	ugg_wifi_post_kev(2u, wf->ap_ssid, wf->ap_ssid_len);
 +	ugg_wifi_post_kev(3u, wf->ap_bssid, 6u);
@@ -4831,6 +4919,7 @@ new file mode 100644
 +		return;
 +	}
 +	wf->wlan_ch   = *wlan_ch;
++	wf->has_vht   = ugg_fw_has_vht;
 +	wf->bss_index = 0xffu;
 +	wf->oper_chan = 1u;
 +	/* Default locally-administered MAC: 02:55:47:47:36:80 ("UGG 3680") */
@@ -4877,7 +4966,15 @@ new file mode 100644
 +			slen = wf->req_scan_ssid_len;
 +			if (slen > 0u && slen <= 32u) memcpy(sbuf, wf->req_scan_ssid, slen);
 +			lck_mtx_unlock(wf->ioctl_lock);
-+			ugg_wifi_do_scan(wf, slen ? sbuf : NULL, slen);
++			if (wf->state == UGG_STA_UP && slen == 0u && wf->cached_num_aps > 0u &&
++			    (ticks - wf->last_scan_ticks) < 20000u) {
++				uint32_t kev_st = 0u;
++				wf->scan_cursor = 0u;
++				ugg_wifi_post_kev(10u, &kev_st, sizeof(kev_st)); /* fast cached SCAN_DONE */
++			} else {
++				ugg_wifi_do_scan(wf, slen ? sbuf : NULL, slen);
++				wf->last_scan_ticks = ticks;
++			}
 +		}
 +		if (wf->req_connect) {
 +			lck_mtx_lock(wf->ioctl_lock);
@@ -4948,7 +5045,15 @@ new file mode 100644
 +	/* Step 3c-1: Linux wcn36xx_smd_load_nv() before HAL_START_REQ */
 +	ugg_wlan_ctrl_load_nv(ch, nv, nv_len);
 +
-+	/* Step 3c-2: WCN36XX_HAL_START_REQ with full wcn3680_cfg_vals TLV payload */
++	/* Step 3c-2: WCN36XX_HAL_START_REQ
++	 * Default to Linux wcn36xx_cfg_vals (45 entries, MCS 5 RA start rate) for
++	 * xiaomi,ugg's 2.4GHz non-DOT11AC chip; boot-arg uggwcnss_3680=1 forces WCN3680. */
++	int use_3680 = 0;
++	(void)PE_parse_boot_argn("uggwcnss_3680", &use_3680, sizeof(use_3680));
++	const struct ugg_cfg_kv *cfgs = use_3680 ? ugg_wcn3680_cfgs : ugg_wcn36xx_cfgs;
++	unsigned n_cfgs = use_3680
++	    ? (unsigned)(sizeof(ugg_wcn3680_cfgs) / sizeof(ugg_wcn3680_cfgs[0]))
++	    : (unsigned)(sizeof(ugg_wcn36xx_cfgs) / sizeof(ugg_wcn36xx_cfgs[0]));
 +	uint8_t *sbuf = kalloc_data(2048u, Z_WAITOK | Z_ZERO);
 +	if (sbuf == NULL) return false;
 +	struct ugg_hal_start_req *sreq = (struct ugg_hal_start_req *)sbuf;
@@ -4956,10 +5061,10 @@ new file mode 100644
 +	sreq->hdr.msg_version = 0u;
 +	sreq->driver_type     = 0u; /* DRIVER_TYPE_PRODUCTION */
 +	uint32_t off = sizeof(*sreq);
-+	for (unsigned i = 0; i < sizeof(ugg_wcn3680_cfgs) / sizeof(ugg_wcn3680_cfgs[0]); i++) {
++	for (unsigned i = 0; i < n_cfgs; i++) {
 +		if (off + sizeof(struct ugg_hal_cfg_tlv) + 4u > 2048u) break;
-+		struct ugg_hal_cfg_tlv tlv = { ugg_wcn3680_cfgs[i].id, 4u, 0u, 0u };
-+		uint32_t val = ugg_wcn3680_cfgs[i].val;
++		struct ugg_hal_cfg_tlv tlv = { cfgs[i].id, 4u, 0u, 0u };
++		uint32_t val = cfgs[i].val;
 +		memcpy(sbuf + off, &tlv, sizeof(tlv));
 +		off += sizeof(tlv);
 +		memcpy(sbuf + off, &val, 4);
@@ -4995,24 +5100,29 @@ new file mode 100644
 +		memcpy(&mtype, pbuf + 0, 2);
 +		memcpy(&mver, pbuf + 2, 2);
 +		memcpy(&mlen, pbuf + 4, 4);
-+		printf("UGG WCNSS: HAL_START_RSP len=%u type=%u ver=%u hdrlen=%u status=%u stas=%u bss=%u (cfg=%u B)!\n",
-+		    plen, mtype, mver, mlen, status, pbuf[10], pbuf[11], off - 16u);
++		printf("UGG WCNSS: HAL_START_RSP len=%u type=%u ver=%u hdrlen=%u api=%u.%u.%u.%u status=%u stas=%u bss=%u (cfg=%u B %s)!\n",
++		    plen, mtype, mver, mlen,
++		    (unsigned)pbuf[15], (unsigned)pbuf[14], (unsigned)pbuf[13], (unsigned)pbuf[12],
++		    status, pbuf[10], pbuf[11], off - 16u, use_3680 ? "3680" : "36xx");
 +		if (plen >= 144u) {
 +			char crm[65], wlan[65];
 +			memcpy(crm, pbuf + 16, 64); crm[64] = '\0';
 +			memcpy(wlan, pbuf + 80, 64); wlan[64] = '\0';
 +			printf("UGG WCNSS: FW crm='%s' wlan='%s'\n", crm, wlan);
 +		}
-+		/* Step 3c-3: WCN36XX_HAL_FEATURE_CAPS_EXCHANGE_REQ */
-+		uint32_t caps_req[6] = { UGG_HAL_FEATURE_CAPS_REQ, 24u, 0u, 0u, 0u, 0u };
++		/* Step 3c-3: WCN36XX_HAL_FEATURE_CAPS_EXCHANGE_REQ (STA_POWERSAVE = bit 13) */
++		uint32_t host_cap0 = (1u << 13);
++		if (use_3680) host_cap0 |= (1u << 2); /* DOT11AC */
++		uint32_t caps_req[6] = { UGG_HAL_FEATURE_CAPS_REQ, 24u, host_cap0, 0u, 0u, 0u };
 +		ugg_smd_send_pkt(ch, caps_req, sizeof(caps_req), NULL, 0);
 +		bzero(pbuf, sizeof(pbuf));
 +		uint32_t clen = ugg_wlan_ctrl_recv_type(ch, UGG_HAL_FEATURE_CAPS_RSP, pbuf, sizeof(pbuf), 3000);
 +		if (clen >= 24u) {
-+			uint32_t fc[4];
-+			memcpy(fc, pbuf + 8, 16);
-+			printf("UGG WCNSS: FEATURE_CAPS_RSP caps=%08x %08x %08x %08x\n",
-+			    fc[0], fc[1], fc[2], fc[3]);
++			memcpy(ugg_fw_feat_caps, pbuf + 8, 16);
++			ugg_fw_has_vht = ((ugg_fw_feat_caps[0] & (1u << 2)) != 0u);
++			printf("UGG WCNSS: FEATURE_CAPS_RSP caps=%08x %08x %08x %08x has_vht=%u\n",
++			    ugg_fw_feat_caps[0], ugg_fw_feat_caps[1], ugg_fw_feat_caps[2], ugg_fw_feat_caps[3],
++			    ugg_fw_has_vht ? 1u : 0u);
 +		}
 +		ugg_wlan_probe_dxe();
 +		return true;

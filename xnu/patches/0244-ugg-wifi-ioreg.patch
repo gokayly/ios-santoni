@@ -1,10 +1,11 @@
 Subject: [PATCH 0244] ugg/wifi: publish IO80211Controller and IO80211Interface IORegistry nub for en0
 
 Adds iokit/Kernel/arm/UggWiFiNub.cpp (built under ARM64_BOARD_CONFIG_SANTONI)
-publishing IO80211Controller -> IO80211Interface with BSD Name="en0",
-IOInterfaceType=6, IOBuiltin=true, IOPrimaryInterface=true, IOMACAddress, and
-IO80211InterfaceRole="Infrastructure" so SystemConfiguration, configd,
-IPConfiguration, wifid, and Settings discover en0 as kSCNetworkInterfaceTypeIEEE80211.
+publishing IO80211Controller ("wlan") -> IO80211Interface ("en0") with
+IOInterfaceName="en0", BSD Name="en0", IOInterfaceType=6, IOBuiltin=true,
+IOPrimaryInterface=true, IOMACAddress, and IO80211InterfaceRole="Infrastructure"
+on the IO80211Interface child only so wifid, IO80211.framework,
+SystemConfiguration, configd, IPConfiguration, and Settings bind to en0.
 
 diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
 --- a/iokit/conf/files.arm64
@@ -40,15 +41,18 @@ diff --git a/iokit/Kernel/arm/UggWiFiNub.cpp b/iokit/Kernel/arm/UggWiFiNub.cpp
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/UggWiFiNub.cpp
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,126 @@
 +/*
-+ * Xiaomi Redmi Note 5A Prime (ugg / WCN3680) IORegistry Wi-Fi nubs.
++ * Xiaomi Redmi Note 5A Prime (ugg / WCN3620/3680) IORegistry Wi-Fi nubs.
 + *
-+ * SystemConfiguration (__SCNetworkInterfaceCreateWithIONetworkInterfaceObject)
-+ * identifies an en0 interface as kSCNetworkInterfaceTypeIEEE80211 only when it
-+ * sees IOInterfaceType == 6 (IFT_ETHER) and IOObjectConformsTo(parent,
-+ * "IO80211Controller"), while IO80211.framework and IPConfiguration look for
-+ * IO80211InterfaceRole == "Infrastructure" on the IO80211Interface entry.
++ * wifid watches IOPropertyMatch { IO80211InterfaceRole = "Infrastructure" }
++ * and matches { IOInterfaceName = "en0" } to obtain the IO80211Interface
++ * entry, then calls IORegistryEntryGetParentEntry to get IO80211Controller
++ * and __SCNetworkInterfaceCreateWithIONetworkInterfaceObject(iface) ->
++ * SCNetworkSetEstablishDefaultInterfaceConfiguration.
++ * Interface properties MUST live only on IO80211Interface (not on the
++ * parent IO80211Controller), otherwise IOServiceGetMatchingService can
++ * return the controller instead of the interface.
 + */
 +#include <pexpert/arm64/board_config.h>
 +
@@ -89,8 +93,9 @@ new file mode 100644
 +static bool ugg_wifi_ioreg_published;
 +
 +static void
-+ugg_wifi_set_common_props(IOService *svc, const uint8_t mac[6])
++ugg_wifi_set_iface_props(IOService *svc, const uint8_t mac[6])
 +{
++	svc->setProperty("IOInterfaceName", "en0");
 +	svc->setProperty("BSD Name", "en0");
 +	svc->setProperty("IOInterfaceNamePrefix", "en");
 +	svc->setProperty("IOInterfaceUnit", (uint64_t)0, 32);
@@ -98,6 +103,7 @@ new file mode 100644
 +	svc->setProperty("IOBuiltin", kOSBooleanTrue);
 +	svc->setProperty("IOPrimaryInterface", kOSBooleanTrue);
 +	svc->setProperty("IO80211InterfaceRole", "Infrastructure");
++	svc->setProperty("IOProviderClass", "IO80211Controller");
 +	OSData *md = OSData::withBytes(mac, 6);
 +	if (md != NULL) {
 +		svc->setProperty("IOMACAddress", md);
@@ -129,8 +135,12 @@ new file mode 100644
 +	IO80211Controller *ctl = OSTypeAlloc(IO80211Controller);
 +	if (ctl != NULL && ctl->init()) {
 +		ctl->setName("wlan");
-+		ctl->setProperty("IOProviderClass", "IO80211Controller");
-+		ugg_wifi_set_common_props(ctl, mac);
++		ctl->setProperty("IOBuiltin", kOSBooleanTrue);
++		OSData *md = OSData::withBytes(mac, 6);
++		if (md != NULL) {
++			ctl->setProperty("IOMACAddress", md);
++			md->release();
++		}
 +		if (provider != NULL) {
 +			ctl->attach(provider);
 +		}
@@ -139,12 +149,11 @@ new file mode 100644
 +		IO80211Interface *iface = OSTypeAlloc(IO80211Interface);
 +		if (iface != NULL && iface->init()) {
 +			iface->setName("en0");
-+			iface->setProperty("IOProviderClass", "IO80211Interface");
-+			ugg_wifi_set_common_props(iface, mac);
++			ugg_wifi_set_iface_props(iface, mac);
 +			iface->attach(ctl);
 +			iface->registerService();
 +			ugg_wifi_ioreg_published = true;
-+			IOLog("UGG WCNSS: published IO80211Controller/IO80211Interface (en0)\n");
++			IOLog("UGG WCNSS: published IO80211Controller/IO80211Interface (IOInterfaceName=en0)\n");
 +		}
 +		OSSafeReleaseNULL(iface);
 +	}
