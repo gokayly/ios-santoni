@@ -48,7 +48,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,5510 @@
+@@ -0,0 +1,5659 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -360,10 +360,26 @@ new file mode 100644
 +#define UGG_RPM_MSG_MSG_ID      0x2367736du     /* "msg#" */
 +#define UGG_RPM_MSG_ERR         0x00727265u     /* "err\0" */
 +#define UGG_RPM_RSC_LDOA        0x616f646cu     /* "ldoa" */
++#define UGG_RPM_RSC_SMPA        0x61706d73u     /* "smpa" */
 +#define UGG_RPM_RSC_CLKA        0x616b6c63u     /* "clka" */
 +#define UGG_RPM_KEY_SWEN        0x6e657773u     /* "swen" */
 +#define UGG_RPM_KEY_UV          0x00007675u     /* "uv\0\0" */
 +#define UGG_RPM_KEY_MA          0x0000616du     /* "ma\0\0" */
++#define UGG_RPM_KEY_VLVL        0x6c766c76u     /* "vlvl" */
++
++/* Pronto PMU (0x0a21b000 + 0x1004 / + 0x1088) Iris XO & NV-download bits
++ * (exact match to Linux drivers/remoteproc/qcom_wcnss.c pronto_v3_data) */
++#define UGG_PMU_CFG_OFF                 0x1004u
++#define UGG_PMU_SPARE_OUT_OFF           0x1088u
++#define UGG_SPARE_NVBIN_DLND            (1u << 25)
++#define UGG_PMU_XO_MODE_MASK            (3u << 1)
++#define UGG_PMU_XO_MODE_19P2            0u
++#define UGG_PMU_IRIS_XO_CFG             (1u << 3)
++#define UGG_PMU_IRIS_XO_EN              (1u << 4)
++#define UGG_PMU_GC_BUS_MUX_SEL_TOP      (1u << 5)
++#define UGG_PMU_IRIS_XO_CFG_STS         (1u << 6)
++#define UGG_PMU_IRIS_RESET              (1u << 7)
++#define UGG_PMU_IRIS_RESET_STS          (1u << 8)
 +
 +static bool ugg_fw_has_vht;
 +static uint32_t ugg_fw_feat_caps[4];
@@ -821,6 +837,102 @@ new file mode 100644
 +	return acked && !had_err;
 +}
 +
++static bool
++ugg_rpm_vote_vlvl(uint32_t rsc, uint32_t rsc_id, uint32_t vlvl, const char *label)
++{
++	if (!ugg_rpm_open()) return false;
++	uint32_t id = ++ugg_rpm_msg_id;
++	uint32_t msg[12];
++	msg[0] = UGG_RPM_MSG_REQ;
++	msg[1] = 20u + 12u;
++	msg[2] = id;
++	msg[3] = 0u; /* active set */
++	msg[4] = rsc;
++	msg[5] = rsc_id;
++	msg[6] = 12u;
++	msg[7] = UGG_RPM_KEY_VLVL;
++	msg[8] = 4u;
++	msg[9] = vlvl;
++	if (!ugg_smd_send_pkt(&ugg_rpm_ch, msg, 40u, NULL, 0)) {
++		return false;
++	}
++	uint8_t resp[128];
++	bool acked = false, had_err = false;
++	for (unsigned ms = 0; ms < 1500; ms += 10) {
++		uint32_t r = ugg_smd_try_recv_pkt(&ugg_rpm_ch, resp, sizeof(resp));
++		if (r >= 8u && ugg_rpm_parse_ack(resp, r, id, label, &had_err)) {
++			acked = true;
++			break;
++		}
++		if (w_rd32(ugg_msgram_va, 0) == UGG_RPM_MSG_REQ) {
++			for (uint32_t k = 0; k < sizeof(resp); k += 4u) {
++				uint32_t w = w_rd32(ugg_msgram_va, k);
++				memcpy(resp + k, &w, 4);
++			}
++			if (ugg_rpm_parse_ack(resp, sizeof(resp), id, label, &had_err)) {
++				acked = true;
++				break;
++			}
++		}
++		ugg_wcnss_sleep_ms(10);
++	}
++	printf("UGG WCNSS: RPM %s (rsc=0x%08x id=%u vlvl=0x%x): %s\n",
++	    label, rsc, rsc_id, vlvl, (acked && !had_err) ? "OK" : (had_err ? "ERR" : "TIMEOUT"));
++	return acked && !had_err;
++}
++
++static void
++ugg_wcnss_configure_iris(void)
++{
++	int do_iris = 1;
++	(void)PE_parse_boot_argn("uggwcnss_iris", &do_iris, sizeof(do_iris));
++	if (!do_iris) {
++		printf("UGG WCNSS: Iris PMU configure skipped (uggwcnss_iris=0)\n");
++		return;
++	}
++	vm_offset_t pmu = ml_io_map(UGG_PRONTO_PA, UGG_PRONTO_SIZE);
++	if (pmu == 0) {
++		printf("UGG WCNSS: Pronto PMU io_map failed\n");
++		return;
++	}
++	uint32_t sp0 = w_rd32(pmu, UGG_PMU_SPARE_OUT_OFF);
++	uint32_t cfg0 = w_rd32(pmu, UGG_PMU_CFG_OFF);
++	/* 1. Indicate NV download capability (Linux wcnss_indicate_nv_download) */
++	w_wr32(pmu, UGG_PMU_SPARE_OUT_OFF, sp0 | UGG_SPARE_NVBIN_DLND);
++	/* 2. Reset & configure WCN3620 Iris 19.2MHz XO (Linux wcnss_configure_iris) */
++	w_wr32(pmu, UGG_PMU_CFG_OFF, 0u);
++	uint32_t val = UGG_PMU_GC_BUS_MUX_SEL_TOP | UGG_PMU_IRIS_XO_EN;
++	w_wr32(pmu, UGG_PMU_CFG_OFF, val);
++	val = (val & ~UGG_PMU_XO_MODE_MASK) | (UGG_PMU_XO_MODE_19P2 << 1);
++	w_wr32(pmu, UGG_PMU_CFG_OFF, val);
++	/* Pulse IRIS_RESET and wait for IRIS_RESET_STS == 0 */
++	val |= UGG_PMU_IRIS_RESET;
++	w_wr32(pmu, UGG_PMU_CFG_OFF, val);
++	unsigned rst_polls = 0;
++	while ((w_rd32(pmu, UGG_PMU_CFG_OFF) & UGG_PMU_IRIS_RESET_STS) && rst_polls < 500u) {
++		ugg_wcnss_sleep_ms(1);
++		rst_polls++;
++	}
++	val &= ~UGG_PMU_IRIS_RESET;
++	w_wr32(pmu, UGG_PMU_CFG_OFF, val);
++	/* Pulse IRIS_XO_CFG and wait for IRIS_XO_CFG_STS == 0 */
++	val |= UGG_PMU_IRIS_XO_CFG;
++	w_wr32(pmu, UGG_PMU_CFG_OFF, val);
++	unsigned xo_polls = 0;
++	while ((w_rd32(pmu, UGG_PMU_CFG_OFF) & UGG_PMU_IRIS_XO_CFG_STS) && xo_polls < 500u) {
++		ugg_wcnss_sleep_ms(1);
++		xo_polls++;
++	}
++	val &= ~(UGG_PMU_GC_BUS_MUX_SEL_TOP | UGG_PMU_IRIS_XO_CFG);
++	w_wr32(pmu, UGG_PMU_CFG_OFF, val);
++	ugg_wcnss_sleep_ms(20);
++	uint32_t sp1 = w_rd32(pmu, UGG_PMU_SPARE_OUT_OFF);
++	uint32_t cfg1 = w_rd32(pmu, UGG_PMU_CFG_OFF);
++	printf("UGG WCNSS: Iris PMU cfg spare=0x%08x->0x%08x cfg=0x%08x->0x%08x (rst_p=%u xo_p=%u)\n",
++	    sp0, sp1, cfg0, cfg1, rst_polls, xo_polls);
++	santoni_log_flush_now();
++}
++
 +static void
 +ugg_wcnss_power_iris(void)
 +{
@@ -838,20 +950,27 @@ new file mode 100644
 +		    oldv[0], newv[0], oldv[1], newv[1], oldv[2], newv[2], oldv[3], newv[3], oldv[4], newv[4]);
 +	}
 +
-+	/* 2. Power Iris RF rails (voltage + HPM load current in mA) & rf_clk2 via RPM-SMD
++	/* 2. Power Pronto MX/CX power domains + Iris RF rails + rf_clk2 via RPM-SMD
 +	 *    Exact values from ugg-pristine.dtb qcom,wcnss-wlan@0a000000:
++	 *      VDDMX      ldoa3  vlvl=0x180 (384, TURBO)
++	 *      VDDCX      smpa2  vlvl=0x200 (512, SUPER_TURBO)
 +	 *      L5_vdddig  1.8V  10mA (0x2710 uA)
 +	 *      L7_vddxo   1.8V  10mA (0x2710 uA)
 +	 *      L9_vddpa   3.3V 515mA (0x7dbb8 uA -> HPM required for 2.4GHz TX PA!)
 +	 *      L19_vddrfa 1.3V 100mA (0x186a0 uA) */
++	bool mx  = ugg_rpm_vote_vlvl(UGG_RPM_RSC_LDOA, 3u, 0x180u, "L3_vddmx");
++	bool cx  = ugg_rpm_vote_vlvl(UGG_RPM_RSC_SMPA, 2u, 0x200u, "S2_vddcx");
 +	bool l5  = ugg_rpm_vote(UGG_RPM_RSC_LDOA, 5u,  1800000u, true,   10u, "L5_vdddig");
 +	bool l7  = ugg_rpm_vote(UGG_RPM_RSC_LDOA, 7u,  1800000u, true,   10u, "L7_vddxo");
 +	bool l9  = ugg_rpm_vote(UGG_RPM_RSC_LDOA, 9u,  3300000u, true,  515u, "L9_vddpa");
 +	bool l19 = ugg_rpm_vote(UGG_RPM_RSC_LDOA, 19u, 1300000u, true,  100u, "L19_vddrfa");
 +	bool clk = ugg_rpm_vote(UGG_RPM_RSC_CLKA, 5u,  0u,       false,   0u, "clka5_rf_clk2");
-+	printf("UGG WCNSS: Iris RF power summary L5=%u L7=%u L9=%u L19=%u rf_clk2=%u\n",
-+	    l5 ? 1u : 0u, l7 ? 1u : 0u, l9 ? 1u : 0u, l19 ? 1u : 0u, clk ? 1u : 0u);
++	printf("UGG WCNSS: Iris RF power summary MX=%u CX=%u L5=%u L7=%u L9=%u L19=%u rf_clk2=%u\n",
++	    mx ? 1u : 0u, cx ? 1u : 0u, l5 ? 1u : 0u, l7 ? 1u : 0u,
++	    l9 ? 1u : 0u, l19 ? 1u : 0u, clk ? 1u : 0u);
 +	ugg_wcnss_sleep_ms(20);
++	/* 3. Indicate NV download & reset/configure WCN3620 Iris XO before PAS release */
++	ugg_wcnss_configure_iris();
 +}
 +
 +#define UGG_WCNSS_VERSION_REQ       0x01000000u
@@ -2652,22 +2771,46 @@ new file mode 100644
 +
 +	busy[pair] = true;
 +	(*head)++;
-+	if (is_low) wf->cnt_txl++; else wf->cnt_txh++;
++	uint64_t tx_seq = is_low ? ++wf->cnt_txl : ++wf->cnt_txh;
++	uint32_t ch_off  = is_low ? UGG_DXE_TX_LOW_OFF : UGG_DXE_TX_HIGH_OFF;
++	uint32_t ch_mask = is_low ? UGG_DXE_INT_CH0_MASK : UGG_DXE_INT_CH4_MASK;
 +
-+	if (!(ugg_dbg_flags() & 2)) {
-+		w_wr32(wf->dxe,
-+	    is_low ? (UGG_DXE_TX_LOW_OFF + UGG_DXE_CH_CTRL_OFF) : (UGG_DXE_TX_HIGH_OFF + UGG_DXE_CH_CTRL_OFF),
-+	    is_low ? UGG_DXE_DEF_CTL_TX_L : UGG_DXE_DEF_CTL_TX_H);
++	int txkick = 0;
++	(void)PE_parse_boot_argn("uggwcnss_txkick", &txkick, sizeof(txkick));
++	bool trace_tx = (!is_low && tx_seq <= 3u) || (is_low && tx_seq <= 2u);
++	if (trace_tx) {
++		printf("UGG WCNSS: TX_%s #%llu pre pair=%u len=%u kick=%d st=0x%08x en=0x%08x raw=0x%08x nxt=0x%08x bd_c=0x%08x skb_c=0x%08x\n",
++		    is_low ? "L" : "H", (unsigned long long)tx_seq, pair, len, txkick,
++		    w_rd32(wf->dxe, ch_off + UGG_DXE_CH_STATUS_OFF),
++		    w_rd32(wf->dxe, UGG_DXE_REG_CH_EN),
++		    w_rd32(wf->dxe, UGG_DXE_INT_SRC_RAW_REG),
++		    w_rd32(wf->dxe, ch_off + UGG_DXE_CH_NEXT_DESC_OFF),
++		    s_bd->d.ctrl, s_skb->d.ctrl);
++		santoni_log_flush_now();
++	}
++
++	if (!(ugg_dbg_flags() & 2) && txkick != 2) {
++		if (txkick == 1 && tx_seq > 1u) {
++			w_wr32(wf->dxe, UGG_DXE_ENCH_ADDR, ch_mask);
++		} else {
++			w_wr32(wf->dxe, ch_off + UGG_DXE_CH_CTRL_OFF,
++			    is_low ? UGG_DXE_DEF_CTL_TX_L : UGG_DXE_DEF_CTL_TX_H);
++		}
 +	}
 +	if (ugg_dbg_flags() & 64) ugg_crumb(30u);
-+	{
-+		static bool logged_first_tx;
-+		if (!logged_first_tx) {
-+			logged_first_tx = true;
-+			printf("UGG WCNSS: first DXE TX_%s pair=%u bd=0x%x pkt=0x%x len=%u ch_st=0x%08x\n",
-+			    is_low ? "L" : "H", pair, bd_pa, pkt_pa, len,
-+			    w_rd32(wf->dxe, (is_low ? UGG_DXE_TX_LOW_OFF : UGG_DXE_TX_HIGH_OFF) + UGG_DXE_CH_STATUS_OFF));
-+		}
++	if (trace_tx) {
++		ugg_wcnss_sleep_ms(1);
++		ugg_dma_sync((vm_offset_t)s_bd, 64u);
++		ugg_dma_sync((vm_offset_t)s_skb, 64u);
++		printf("UGG WCNSS: TX_%s #%llu post st=0x%08x en=0x%08x raw=0x%08x nxt=0x%08x csr=0x%08x bd_c=0x%08x skb_c=0x%08x\n",
++		    is_low ? "L" : "H", (unsigned long long)tx_seq,
++		    w_rd32(wf->dxe, ch_off + UGG_DXE_CH_STATUS_OFF),
++		    w_rd32(wf->dxe, UGG_DXE_REG_CH_EN),
++		    w_rd32(wf->dxe, UGG_DXE_INT_SRC_RAW_REG),
++		    w_rd32(wf->dxe, ch_off + UGG_DXE_CH_NEXT_DESC_OFF),
++		    w_rd32(wf->dxe, UGG_DXE_REG_CSR_RESET),
++		    s_bd->d.ctrl, s_skb->d.ctrl);
++		santoni_log_flush_now();
 +	}
 +	return true;
 +}
@@ -3085,6 +3228,7 @@ new file mode 100644
 +	printf("UGG WCNSS: CONFIG_BSS(upd=%u ver=%u enc=%u) OK bss_idx=%u bss_sta=%u dpu=%u sig=%u\n",
 +	    update ? 1u : 0u, req->hdr.msg_version, enc_type, wf->bss_index, wf->bss_sta_index,
 +	    wf->bss_dpu_desc_index, wf->ucast_dpu_sign);
++	santoni_log_flush_now();
 +	return true;
 +}
 +
@@ -4575,7 +4719,7 @@ new file mode 100644
 +		36, 40, 44, 48, 149, 153, 157, 161
 +	};
 +	unsigned n_chans = wf->has_vht ? (unsigned)sizeof(chans) : 13u;
-+	int passive = 0;
++	int passive = 1;
 +	(void)PE_parse_boot_argn("uggwcnss_passive", &passive, sizeof(passive));
 +	wf->scanning = true;
 +	wf->num_aps = 0;
@@ -4653,6 +4797,7 @@ new file mode 100644
 +		    ap->bssid[0], ap->bssid[1], ap->bssid[2], ap->bssid[3], ap->bssid[4], ap->bssid[5],
 +		    ap->ssid_len ? sbuf : "<hidden>");
 +	}
++	santoni_log_flush_now();
 +}
 +
 +static void
@@ -4942,10 +5087,12 @@ new file mode 100644
 +	ugg_wifi_create_en0(wf);
 +
 +	ugg_wifi_do_scan(wf, NULL, 0);
-+	if (wf->conf.valid) {
++	int autoconn = 1;
++	(void)PE_parse_boot_argn("uggwcnss_autoconnect", &autoconn, sizeof(autoconn));
++	if (wf->conf.valid && autoconn) {
 +		(void)ugg_wifi_connect(wf);
 +	} else {
-+		printf("UGG WCNSS: en0 ready (awaiting Settings Wi-Fi or /var/mobile/wifi.conf)\n");
++		printf("UGG WCNSS: en0 ready (autoconn=%d, awaiting Settings Wi-Fi or /var/mobile/wifi.conf)\n", autoconn);
 +	}
 +
 +	/* Steady-state 1 ms data/control poll loop */
@@ -5020,7 +5167,9 @@ new file mode 100644
 +				}
 +			}
 +		} else if ((ticks % 15000u) == 14999u) {
-+			if (ugg_load_wifi_conf(wf)) {
++			int autoconn = 1;
++			(void)PE_parse_boot_argn("uggwcnss_autoconnect", &autoconn, sizeof(autoconn));
++			if (autoconn && ugg_load_wifi_conf(wf)) {
 +				ugg_wifi_do_scan(wf, NULL, 0);
 +				(void)ugg_wifi_connect(wf);
 +			}
