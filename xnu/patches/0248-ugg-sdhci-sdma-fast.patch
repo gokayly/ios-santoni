@@ -301,7 +301,7 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
  	}
  	return sdhci_write_pio((uint32_t)lba, count, buf);
  
-@@ -2194,6 +2358,123 @@
+@@ -2194,6 +2358,112 @@
  }
  
  /*
@@ -329,16 +329,14 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
 +	(void)PE_parse_boot_argn("santonisdhci_dma", &want_dma, sizeof(want_dma));
 +	(void)PE_parse_boot_argn("santonisdhci_dma_wr", &want_wr, sizeof(want_wr));
 +	if (want_dma == 0) {
-+		printf("SANTONI SDHCI: SDMA disabled by boot-arg
-+");
++		printf("SANTONI SDHCI: SDMA disabled by boot-arg\n");
 +		return;
 +	}
 +	if (!(caps & SDHCI_CAN_DO_SDMA) || se.dma_pa == 0 ||
 +	    (se.dma_pa & 0xfffu) != 0 ||
 +	    (se.dma_pa + BOUNCE_SIZE) > 0x100000000ull ||
 +	    se.sec_count < 1050u) {
-+		printf("SANTONI SDHCI: SDMA unavailable (caps=0x%08x pa=0x%llx)
-+",
++		printf("SANTONI SDHCI: SDMA unavailable (caps=0x%08x pa=0x%llx)\n",
 +		    caps, (unsigned long long)se.dma_pa);
 +		return;
 +	}
@@ -349,37 +347,32 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
 +	/* Stage 1: single-block LBA 1 (GPT header) exact byte compare */
 +	err = sdhci_read_pio(17, 1, 1, ref512);
 +	if (err) {
-+		printf("SANTONI SDHCI: SDMA probe PIO1 failed (%d)
-+", err);
++		printf("SANTONI SDHCI: SDMA probe PIO1 failed (%d)\n", err);
 +		return;
 +	}
 +	memset(bounce, 0x5a, SDHCI_BLOCK);
 +	err = sdhci_xfer_sdma(1, 1, true);
 +	if (err || memcmp(bounce, ref512, SDHCI_BLOCK) != 0) {
-+		printf("SANTONI SDHCI: SDMA 1-blk verify failed (err=%d); staying on PIO
-+", err);
++		printf("SANTONI SDHCI: SDMA 1-blk verify failed (err=%d); staying on PIO\n", err);
 +		return;
 +	}
 +
 +	/* Stage 2: 16-block multi-block LBA 0..15 CRC32 compare */
 +	err = sdhci_read_pio(18, 0, 16, bounce);
 +	if (err) {
-+		printf("SANTONI SDHCI: SDMA probe PIO16 failed (%d)
-+", err);
++		printf("SANTONI SDHCI: SDMA probe PIO16 failed (%d)\n", err);
 +		return;
 +	}
 +	crc_pio16 = santoni_crc32(bounce, 16u * SDHCI_BLOCK);
 +	memset(bounce, 0x5a, 16u * SDHCI_BLOCK);
 +	err = sdhci_xfer_sdma(0, 16, true);
 +	if (err) {
-+		printf("SANTONI SDHCI: SDMA 16-blk failed (%d); staying on PIO
-+", err);
++		printf("SANTONI SDHCI: SDMA 16-blk failed (%d); staying on PIO\n", err);
 +		return;
 +	}
 +	crc_dma16 = santoni_crc32(bounce, 16u * SDHCI_BLOCK);
 +	if (crc_dma16 != crc_pio16) {
-+		printf("SANTONI SDHCI: SDMA 16-blk CRC mismatch (pio=0x%08x dma=0x%08x); staying on PIO
-+",
++		printf("SANTONI SDHCI: SDMA 16-blk CRC mismatch (pio=0x%08x dma=0x%08x); staying on PIO\n",
 +		    crc_pio16, crc_dma16);
 +		return;
 +	}
@@ -389,8 +382,7 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
 +	err = sdhci_read_pio(18, 0, 1050, bounce);
 +	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &t_pio_ns);
 +	if (err) {
-+		printf("SANTONI SDHCI: SDMA probe PIO1050 failed (%d)
-+", err);
++		printf("SANTONI SDHCI: SDMA probe PIO1050 failed (%d)\n", err);
 +		return;
 +	}
 +	crc_pio_big = santoni_crc32(bounce, 1050u * SDHCI_BLOCK);
@@ -399,14 +391,12 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
 +	err = sdhci_xfer_sdma(0, 1050, true);
 +	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &t_dma_ns);
 +	if (err) {
-+		printf("SANTONI SDHCI: SDMA 1050-blk boundary test failed (%d); staying on PIO
-+", err);
++		printf("SANTONI SDHCI: SDMA 1050-blk boundary test failed (%d); staying on PIO\n", err);
 +		return;
 +	}
 +	crc_dma_big = santoni_crc32(bounce, 1050u * SDHCI_BLOCK);
 +	if (crc_dma_big != crc_pio_big) {
-+		printf("SANTONI SDHCI: SDMA 1050-blk CRC mismatch (pio=0x%08x dma=0x%08x); staying on PIO
-+",
++		printf("SANTONI SDHCI: SDMA 1050-blk CRC mismatch (pio=0x%08x dma=0x%08x); staying on PIO\n",
 +		    crc_pio_big, crc_dma_big);
 +		return;
 +	}
@@ -414,8 +404,7 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
 +	se.use_dma = true;
 +	se.use_dma_wr = (want_wr != 0);
 +	printf("SANTONI SDHCI: SDMA verified (caps=0x%08x pa=0x%llx wr=%d "
-+	    "525KiB PIO=%llu us SDMA=%llu us crc=0x%08x)
-+",
++	    "525KiB PIO=%llu us SDMA=%llu us crc=0x%08x)\n",
 +	    caps, (unsigned long long)se.dma_pa, se.use_dma_wr ? 1 : 0,
 +	    (unsigned long long)(t_pio_ns / 1000u),
 +	    (unsigned long long)(t_dma_ns / 1000u), crc_dma_big);
@@ -425,7 +414,7 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
   * Validate the GPT and look up both partitions we care about:
   *  - "userdata" (or the emmcroot= override) becomes the BSD disk emmcroot0
   *    (se.first_block / se.nblocks),
-@@ -2477,10 +2758,16 @@
+@@ -2477,10 +2747,16 @@
  		 */
  		if (rd) {
  			lck_mtx_lock(&santoni_sdhci_lock);
@@ -446,7 +435,7 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
  			}
  			lck_mtx_unlock(&santoni_sdhci_lock);
  			if (!error && user) {
-@@ -2507,14 +2794,20 @@
+@@ -2507,14 +2783,20 @@
  			}
  		} else {
  			lck_mtx_lock(&santoni_sdhci_lock);
@@ -474,7 +463,7 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
  			}
  			lck_mtx_unlock(&santoni_sdhci_lock);
  		}
-@@ -2810,6 +3103,7 @@
+@@ -2810,6 +3092,7 @@
  		error = sdhci_verify_highspeed_bus(se.sec_count);
  	}
  	if (!error) {
