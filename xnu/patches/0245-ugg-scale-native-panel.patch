@@ -73,7 +73,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  		    SWEET_FB_FORMAT_BGRA);
  		fPanelMem = IOMemoryDescriptor::withPhysicalAddress(fPhys,
  		    ((vm_size_t)fPanelStride * fHeight + page_size - 1) & ~(vm_size_t)(page_size - 1),
-@@ -749,6 +765,52 @@
+@@ -749,6 +765,83 @@
  	}
  }
  
@@ -84,29 +84,60 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +	if (dstW == 0 || dstH == 0 || srcW == 0 || srcH == 0) {
 +		return;
 +	}
++	static uint16_t sx_lut[1024];
++	static uint32_t lut_dw = 0, lut_sw = 0;
 +	uint64_t xstep = ((uint64_t)srcW << 32) / dstW;
 +	uint64_t ystep = ((uint64_t)srcH << 32) / dstH;
++	bool use_lut = (dstW <= 1024u && srcW <= 65535u);
++	if (use_lut && (lut_dw != dstW || lut_sw != srcW)) {
++		uint64_t xp = xstep >> 1;
++		for (uint32_t i = 0; i < dstW; i++, xp += xstep) {
++			uint32_t sx = (uint32_t)(xp >> 32);
++			sx_lut[i] = (uint16_t)(sx < srcW ? sx : srcW - 1u);
++		}
++		lut_dw = dstW;
++		lut_sw = srcW;
++	}
 +	uint64_t ypos = ystep >> 1;
 +	for (uint32_t dy = 0; dy < dstH; dy++, ypos += ystep) {
 +		uint32_t sy = (uint32_t)(ypos >> 32);
 +		if (sy >= srcH) {
-+			sy = srcH - 1;
++			sy = srcH - 1u;
 +		}
 +		const uint32_t *in = (const uint32_t *)(src + (uint64_t)sy * srcStride);
 +		volatile uint8_t *out = (volatile uint8_t *)(panel + (uint64_t)dy * panelStride);
 +		uint32_t dx = 0;
-+		uint64_t xpos = xstep >> 1;
++		if (use_lut && ((uintptr_t)out & 7u) == 0) {
++			for (; dx + 8u <= dstW; dx += 8u, out += 24) {
++				if (dx + 32u < dstW) {
++					__builtin_prefetch(&in[sx_lut[dx + 32u]], 0, 0);
++				}
++				uint64_t p0 = in[sx_lut[dx + 0u]] & 0x00ffffffull;
++				uint64_t p1 = in[sx_lut[dx + 1u]] & 0x00ffffffull;
++				uint64_t p2 = in[sx_lut[dx + 2u]] & 0x00ffffffull;
++				uint64_t p3 = in[sx_lut[dx + 3u]] & 0x00ffffffull;
++				uint64_t p4 = in[sx_lut[dx + 4u]] & 0x00ffffffull;
++				uint64_t p5 = in[sx_lut[dx + 5u]] & 0x00ffffffull;
++				uint64_t p6 = in[sx_lut[dx + 6u]] & 0x00ffffffull;
++				uint64_t p7 = in[sx_lut[dx + 7u]] & 0x00ffffffull;
++				volatile uint64_t *q = (volatile uint64_t *)(volatile void *)out;
++				q[0] = p0 | (p1 << 24) | ((p2 & 0xffffull) << 48);
++				q[1] = (p2 >> 16) | (p3 << 8) | (p4 << 32) | ((p5 & 0xffull) << 56);
++				q[2] = (p5 >> 8) | (p6 << 16) | (p7 << 40);
++			}
++		}
++		uint64_t xpos = (xstep >> 1) + (uint64_t)dx * xstep;
 +		if (((uintptr_t)out & 3u) == 0) {
-+			for (; dx + 4 <= dstW; dx += 4, out += 12) {
++			for (; dx + 4u <= dstW; dx += 4u, out += 12) {
 +				uint32_t sx0 = (uint32_t)(xpos >> 32); xpos += xstep;
 +				uint32_t sx1 = (uint32_t)(xpos >> 32); xpos += xstep;
 +				uint32_t sx2 = (uint32_t)(xpos >> 32); xpos += xstep;
 +				uint32_t sx3 = (uint32_t)(xpos >> 32); xpos += xstep;
-+				uint32_t a = in[sx0 < srcW ? sx0 : srcW - 1];
-+				uint32_t b = in[sx1 < srcW ? sx1 : srcW - 1];
-+				uint32_t c = in[sx2 < srcW ? sx2 : srcW - 1];
-+				uint32_t d = in[sx3 < srcW ? sx3 : srcW - 1];
-+				volatile uint32_t *words = (volatile uint32_t *)out;
++				uint32_t a = in[sx0 < srcW ? sx0 : srcW - 1u];
++				uint32_t b = in[sx1 < srcW ? sx1 : srcW - 1u];
++				uint32_t c = in[sx2 < srcW ? sx2 : srcW - 1u];
++				uint32_t d = in[sx3 < srcW ? sx3 : srcW - 1u];
++				volatile uint32_t *words = (volatile uint32_t *)(volatile void *)out;
 +				words[0] = (a & 0x00ffffffu) | (b << 24);
 +				words[1] = ((b >> 8) & 0x0000ffffu) | (c << 16);
 +				words[2] = ((c >> 16) & 0x000000ffu) | (d << 8);
@@ -114,7 +145,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +		}
 +		for (; dx < dstW; dx++, xpos += xstep) {
 +			uint32_t sx = (uint32_t)(xpos >> 32);
-+			uint32_t p = in[sx < srcW ? sx : srcW - 1];
++			uint32_t p = in[sx < srcW ? sx : srcW - 1u];
 +			out[0] = (uint8_t)p;
 +			out[1] = (uint8_t)(p >> 8);
 +			out[2] = (uint8_t)(p >> 16);
@@ -126,7 +157,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  void
  AppleCLCD::blitPanel()
  {
-@@ -757,6 +819,22 @@
+@@ -757,6 +850,22 @@
  	}
  	sweet_bgra_to_bgr24(fPanelVA, fPanelStride, (const uint8_t *)fPixels,
  	    fRowBytes, fWidth, fHeight);
@@ -149,7 +180,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	/* Write-combining memory: complete the stores before the panel fetches. */
  	__asm__ volatile("dsb sy" ::: "memory");
  }
-@@ -1253,16 +1331,23 @@
+@@ -1253,16 +1362,23 @@
  				if (rw <= 0 || rh <= 0) { rw = (int32_t)s->width; rh = (int32_t)s->height; }
  				uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
  				uintptr_t src = s->kernelAddress();
@@ -178,7 +209,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  					__asm__ volatile("dsb sy" ::: "memory");
  					s->release();
  					return;
-@@ -1325,11 +1410,14 @@
+@@ -1325,11 +1441,14 @@
  		if (h > (int32_t)s->height - sy) {
  			h = (int32_t)s->height - sy;
  		}
@@ -198,7 +229,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  		}
  		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
  		    (uint64_t)(sx + w) * 4;
-@@ -1339,7 +1427,7 @@
+@@ -1339,7 +1458,7 @@
  		}
  		if (src != 0 && bpe == 4) {
  			for (int32_t y = 0; y < h; y++) {
@@ -207,7 +238,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
  				    (size_t)w * 4);
  			}
-@@ -1350,7 +1438,7 @@
+@@ -1350,7 +1469,7 @@
  		flipBack();
  	} else {
  		/* santoni: no MDP to scan the composed frame, push it to the panel. */
