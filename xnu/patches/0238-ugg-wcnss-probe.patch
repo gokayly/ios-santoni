@@ -48,7 +48,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,5889 @@
+@@ -0,0 +1,5989 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -84,6 +84,7 @@ new file mode 100644
 +#include <kern/sched_prim.h>
 +#include <kern/thread.h>
 +#include <net/if.h>
++#include <net/bpf.h>
 +#include <net/if_media.h>
 +#include <net/if_types.h>
 +#include <net/ethernet.h>
@@ -2301,7 +2302,7 @@ new file mode 100644
 + * ============================================================================ */
 +
 +#define UGG_MAX_SCAN_APS        32u
-+#define UGG_WIFI_TXQ_LEN        32u
++#define UGG_WIFI_TXQ_LEN        128u
 +
 +struct ugg_scan_ap {
 +	uint8_t  bssid[6];
@@ -3825,6 +3826,37 @@ new file mode 100644
 +}
 +
 +static void
++ugg_log_eth_pkt(const char *dir, uint32_t seq, const uint8_t *e, uint32_t len)
++{
++	if (len < 14u) return;
++	uint16_t etype = (uint16_t)(((uint16_t)e[12] << 8) | e[13]);
++	if (etype == 0x0806u && len >= 42u) {
++		uint16_t op = (uint16_t)(((uint16_t)e[20] << 8) | e[21]);
++		printf("UGG WCNSS: PKT %s #%u ARP op=%u %u.%u.%u.%u->%u.%u.%u.%u len=%u\n",
++		    dir, seq, (unsigned)op,
++		    e[28], e[29], e[30], e[31], e[38], e[39], e[40], e[41], len);
++	} else if (etype == 0x0800u && len >= 34u) {
++		uint8_t ihl = (uint8_t)((e[14] & 0x0fu) * 4u);
++		uint8_t proto = e[23];
++		if ((proto == 6u || proto == 17u) && ihl >= 20u && len >= (uint32_t)(14u + ihl + 4u)) {
++			const uint8_t *l4 = e + 14u + ihl;
++			uint16_t sp = (uint16_t)(((uint16_t)l4[0] << 8) | l4[1]);
++			uint16_t dp = (uint16_t)(((uint16_t)l4[2] << 8) | l4[3]);
++			printf("UGG WCNSS: PKT %s #%u %s %u.%u.%u.%u:%u->%u.%u.%u.%u:%u len=%u\n",
++			    dir, seq, (proto == 6u) ? "TCP" : "UDP",
++			    e[26], e[27], e[28], e[29], (unsigned)sp,
++			    e[30], e[31], e[32], e[33], (unsigned)dp, len);
++		} else {
++			printf("UGG WCNSS: PKT %s #%u IPv4 p=%u %u.%u.%u.%u->%u.%u.%u.%u len=%u\n",
++			    dir, seq, (unsigned)proto,
++			    e[26], e[27], e[28], e[29], e[30], e[31], e[32], e[33], len);
++		}
++	} else {
++		printf("UGG WCNSS: PKT %s #%u eth=0x%04x len=%u\n", dir, seq, (unsigned)etype, len);
++	}
++}
++
++static void
 +ugg_wifi_rx_80211(struct ugg_wifi_ctx *wf, const struct ugg_rx_bd *bd,
 +    const uint8_t *f, uint32_t flen)
 +{
@@ -3902,6 +3934,10 @@ new file mode 100644
 +		ugg_dhcp_sniff_rx(wf, e, elen);
 +
 +		if (wf->ifp != NULL && elen >= ETHER_HDR_LEN && elen <= ETHER_MAX_LEN) {
++			static uint32_t rx_pkt_log;
++			if (rx_pkt_log < 40u) {
++				ugg_log_eth_pkt("RX", ++rx_pkt_log, e, elen);
++			}
 +			mbuf_t m = NULL;
 +			unsigned int maxchunks = 1u;
 +			if (mbuf_allocpacket(MBUF_DONTWAIT, elen, &maxchunks, &m) == 0 &&
@@ -3915,6 +3951,7 @@ new file mode 100644
 +				mbuf_pkthdr_adjustlen(m, -ETHER_HDR_LEN);
 +				(void)mbuf_setdata(m, (char *)mbuf_data(m) + ETHER_HDR_LEN,
 +				    mbuf_len(m) - ETHER_HDR_LEN);
++				bpf_tap_in(wf->ifp, DLT_EN10MB, m, hdr, ETHER_HDR_LEN);
 +				stats.packets_in = 1;
 +				stats.bytes_in   = elen;
 +				wf->cnt_rx_eth++;
@@ -3930,34 +3967,54 @@ new file mode 100644
 + * Stage 5: XNU BSD Ethernet Interface en0 + IPv4/Route Configuration
 + * ============================================================================ */
 +
-+static errno_t
-+ugg_wifi_if_output(ifnet_t ifp, mbuf_t m)
++static void
++ugg_wifi_if_start(ifnet_t ifp)
 +{
 +	struct ugg_wifi_ctx *wf = ugg_wf;
++	mbuf_t m = NULL;
++	bool woke = false;
++
 +	if (wf == NULL || wf->lock == NULL) {
-+		mbuf_freem(m);
-+		return 0;
++		while (ifnet_dequeue(ifp, &m) == 0 && m != NULL) {
++			mbuf_freem(m);
++		}
++		return;
 +	}
-+	lck_mtx_lock(wf->lock);
-+	if (wf->state != UGG_STA_UP || wf->txq_count >= UGG_WIFI_TXQ_LEN) {
++
++	for (;;) {
++		lck_mtx_lock(wf->lock);
++		bool full = (wf->txq_count >= UGG_WIFI_TXQ_LEN);
 +		lck_mtx_unlock(wf->lock);
-+		mbuf_freem(m);
-+		ifnet_stat_increment_out(ifp, 0, 0, 1);
-+		return 0;
++		if (full) {
++			break;
++		}
++		if (ifnet_dequeue(ifp, &m) != 0 || m == NULL) {
++			break;
++		}
++		lck_mtx_lock(wf->lock);
++		if (wf->state != UGG_STA_UP || wf->txq_count >= UGG_WIFI_TXQ_LEN) {
++			lck_mtx_unlock(wf->lock);
++			mbuf_freem(m);
++			ifnet_stat_increment_out(ifp, 0, 0, 1);
++			continue;
++		}
++		wf->txq[(wf->txq_head + wf->txq_count) % UGG_WIFI_TXQ_LEN] = m;
++		wf->txq_count++;
++		lck_mtx_unlock(wf->lock);
++		woke = true;
 +	}
-+	ifnet_stat_increment_out(ifp, 1, mbuf_pkthdr_len(m), 0);
-+	wf->txq[(wf->txq_head + wf->txq_count) % UGG_WIFI_TXQ_LEN] = m;
-+	wf->txq_count++;
-+	lck_mtx_unlock(wf->lock);
-+	thread_wakeup_one(&ugg_wcnss_sleep_chan);
-+	return 0;
++	if (woke) {
++		thread_wakeup_one(&ugg_wcnss_sleep_chan);
++	}
 +}
 +
 +static void
 +ugg_wifi_drain_txq(struct ugg_wifi_ctx *wf)
 +{
 +	if (wf == NULL || wf->lock == NULL) return;
-+	for (unsigned i = 0; i < 16u; i++) {
++	unsigned drained = 0u;
++	static uint32_t tx_pkt_log;
++	for (unsigned i = 0; i < 32u; i++) {
 +		lck_mtx_lock(wf->lock);
 +		if (wf->txq_count == 0u) {
 +			lck_mtx_unlock(wf->lock);
@@ -3969,13 +4026,24 @@ new file mode 100644
 +		lck_mtx_unlock(wf->lock);
 +
 +		size_t len = mbuf_pkthdr_len(m);
++		if (wf->ifp != NULL) {
++			ifnet_stat_increment_out(wf->ifp, 1, (u_int32_t)len, 0);
++			bpf_tap_out(wf->ifp, DLT_EN10MB, m, NULL, 0);
++		}
 +		if (len >= 14u && len <= 1518u && wf->state == UGG_STA_UP) {
 +			mbuf_copydata(m, 0, len, wf->tx_eth);
++			if (tx_pkt_log < 40u) {
++				ugg_log_eth_pkt("TX", ++tx_pkt_log, wf->tx_eth, (uint32_t)len);
++			}
 +			if (ugg_tx_eth_over_wifi(wf, wf->tx_eth, (uint32_t)len, false)) {
 +				wf->cnt_tx_eth++;
 +			}
 +		}
 +		mbuf_freem(m);
++		drained++;
++	}
++	if (drained > 0u && wf->ifp != NULL) {
++		ifnet_start(wf->ifp);
 +	}
 +}
 +
@@ -4029,26 +4097,31 @@ new file mode 100644
 +/* Notify configd / IPConfiguration of BSD en0 link state transitions so
 + * SystemConfiguration starts DHCPv4 & publishes Global DNS for mDNSResponder/Safari. */
 +static void
-+ugg_wifi_post_dl_link(bool up)
++ugg_wifi_post_dl_link(struct ugg_wifi_ctx *wf, bool up)
 +{
++	if (wf == NULL || wf->ifp == NULL) {
++		return;
++	}
 +	struct {
 +		uint32_t if_family;
 +		uint32_t if_unit;
 +		char     if_name[IFNAMSIZ];
 +	} ned;
 +	bzero(&ned, sizeof(ned));
-+	ned.if_family = IFNET_FAMILY_ETHERNET;
-+	ned.if_unit   = 0u;
-+	snprintf(ned.if_name, sizeof(ned.if_name), "en");
-+	struct kev_msg msg;
-+	bzero(&msg, sizeof(msg));
-+	msg.vendor_code       = 1u; /* KEV_VENDOR_APPLE */
-+	msg.kev_class         = 1u; /* KEV_NETWORK_CLASS */
-+	msg.kev_subclass      = 2u; /* KEV_DL_SUBCLASS */
-+	msg.event_code        = up ? 13u /* KEV_DL_LINK_ON */ : 12u /* KEV_DL_LINK_OFF */;
-+	msg.dv[0].data_ptr    = &ned;
-+	msg.dv[0].data_length = sizeof(ned);
-+	(void)kev_post_msg(&msg);
++	ned.if_family = ifnet_family(wf->ifp);
++	ned.if_unit   = (uint32_t)ifnet_unit(wf->ifp);
++	strlcpy(ned.if_name, ifnet_name(wf->ifp), IFNAMSIZ);
++
++	_Alignas(struct kern_event_msg) uint8_t msgbuf[KEV_MSG_HEADER_SIZE + sizeof(ned)];
++	bzero(msgbuf, sizeof(msgbuf));
++	struct kern_event_msg *hdr = (struct kern_event_msg *)(void *)msgbuf;
++	hdr->total_size   = (u_int32_t)(KEV_MSG_HEADER_SIZE + sizeof(ned));
++	hdr->vendor_code  = 1u; /* KEV_VENDOR_APPLE */
++	hdr->kev_class    = 1u; /* KEV_NETWORK_CLASS */
++	hdr->kev_subclass = 2u; /* KEV_DL_SUBCLASS */
++	hdr->event_code   = up ? 13u /* KEV_DL_LINK_ON */ : 12u /* KEV_DL_LINK_OFF */;
++	memcpy(msgbuf + KEV_MSG_HEADER_SIZE, &ned, sizeof(ned));
++	(void)ifnet_event(wf->ifp, hdr);
 +}
 +
 +static bool
@@ -4535,15 +4608,27 @@ new file mode 100644
 +		printf("UGG WCNSS: if_ioctl enter cmd=0x%lx t=%u\n", cmd, rtype);
 +	}
 +	errno_t ret = EOPNOTSUPP;
-+	if (cmd == SIOCGIFMEDIA || cmd == UGG_SIOCGIFMEDIA) {
++	if (cmd == SIOCGIFMEDIA || cmd == SIOCGIFMEDIA32 || cmd == SIOCGIFMEDIA64 || cmd == UGG_SIOCGIFMEDIA) {
 +		if (data == NULL) { ret = EINVAL; goto out; }
 +		struct ifmediareq *ifmr = (struct ifmediareq *)data;
++		user_addr_t uaddr = (cmd == SIOCGIFMEDIA32)
++		    ? CAST_USER_ADDR_T(((struct ifmediareq32 *)data)->ifmu_ulist)
++		    : (user_addr_t)((struct ifmediareq64 *)data)->ifmu_ulist;
++		int req_cnt = ifmr->ifm_count;
 +		ifmr->ifm_current = IFM_IEEE80211 | IFM_AUTO;
 +		ifmr->ifm_active  = IFM_IEEE80211 | IFM_AUTO;
 +		ifmr->ifm_mask    = 0;
 +		ifmr->ifm_status  = IFM_AVALID | ((ugg_wf != NULL && ugg_wf->state == UGG_STA_UP) ? IFM_ACTIVE : 0);
-+		if (ifmr->ifm_count == 0) ifmr->ifm_count = 1;
-+		ret = 0;
++		if (uaddr == USER_ADDR_NULL) {
++			ifmr->ifm_count = 1;
++			ret = 0;
++		} else if (req_cnt > 0) {
++			int word = IFM_IEEE80211 | IFM_AUTO;
++			ifmr->ifm_count = 1;
++			ret = copyout(&word, uaddr, sizeof(word));
++		} else {
++			ret = 0;
++		}
 +		goto out;
 +	}
 +	if (cmd == SIOCGA8211) {
@@ -4632,51 +4717,58 @@ new file mode 100644
 +
 +	struct ifnet_init_eparams init;
 +	bzero(&init, sizeof(init));
-+	init.ver              = IFNET_INIT_CURRENT_VERSION;
-+	init.len              = sizeof(init);
-+	init.flags            = IFNET_INIT_LEGACY;
-+	init.uniqueid         = "ugg-wcn3680-wlan";
-+	init.uniqueid_len     = sizeof("ugg-wcn3680-wlan") - 1;
-+	init.name             = "en";
-+	init.unit             = 0;
-+	init.family           = IFNET_FAMILY_ETHERNET;
-+	init.subfamily        = IFNET_SUBFAMILY_WIFI;
-+	init.type             = IFT_ETHER;
-+	init.output           = ugg_wifi_if_output;
-+	init.demux            = ether_demux;
-+	init.add_proto        = ether_add_proto;
-+	init.del_proto        = ether_del_proto;
-+	init.check_multi      = ether_check_multi;
-+	init.framer_extended  = ether_frameout_extended;
-+	init.ioctl            = ugg_wifi_if_ioctl;
-+	init.detach           = ugg_wifi_if_detach;
-+	init.broadcast_addr   = etherbroadcastaddr;
-+	init.broadcast_len    = ETHER_ADDR_LEN;
++	init.ver                = IFNET_INIT_CURRENT_VERSION;
++	init.len                = sizeof(init);
++	init.flags              = 0;
++	init.sndq_maxlen        = UGG_WIFI_TXQ_LEN;
++	init.uniqueid           = "ugg-wcn3680-wlan";
++	init.uniqueid_len       = sizeof("ugg-wcn3680-wlan") - 1;
++	init.name               = "en";
++	init.unit               = 0;
++	init.family             = IFNET_FAMILY_ETHERNET;
++	init.subfamily          = IFNET_SUBFAMILY_WIFI;
++	init.type               = IFT_ETHER;
++	init.output             = NULL;
++	init.start              = ugg_wifi_if_start;
++	init.output_sched_model = IFNET_SCHED_MODEL_NORMAL;
++	init.demux              = ether_demux;
++	init.add_proto          = ether_add_proto;
++	init.del_proto          = ether_del_proto;
++	init.check_multi        = ether_check_multi;
++	init.framer_extended    = ether_frameout_extended;
++	init.ioctl              = ugg_wifi_if_ioctl;
++	init.detach             = ugg_wifi_if_detach;
++	init.broadcast_addr     = etherbroadcastaddr;
++	init.broadcast_len      = ETHER_ADDR_LEN;
 +
 +	if (ifnet_allocate_extended(&init, &wf->ifp) != 0) {
 +		printf("UGG WCNSS: en0 ifnet_allocate failed\n");
 +		wf->ifp = NULL;
 +		return;
 +	}
++	(void)ifnet_set_capabilities_enabled(wf->ifp, 0, (u_int32_t)-1);
 +	ifnet_set_addrlen(wf->ifp, ETHER_ADDR_LEN);
 +	ifnet_set_hdrlen(wf->ifp, sizeof(struct ether_header));
 +	ifnet_set_mtu(wf->ifp, ETHERMTU);
 +	ifnet_set_baudrate(wf->ifp, 54000000);
 +	ifnet_set_flags(wf->ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff);
++	(void)ifnet_set_offload(wf->ifp, 0);
 +	if (ifnet_attach(wf->ifp, NULL) != 0) {
 +		printf("UGG WCNSS: en0 ifnet_attach failed\n");
 +		wf->ifp = NULL;
 +		return;
 +	}
 +	ifnet_set_lladdr(wf->ifp, wf->self_mac, ETHER_ADDR_LEN);
++	errno_t bpf_rc = bpf_attach(wf->ifp, DLT_EN10MB, ETHER_HDR_LEN, NULL, NULL);
 +	ifnet_set_flags(wf->ifp, IFF_UP | ((wf->state == UGG_STA_UP) ? IFF_RUNNING : 0), IFF_UP | IFF_RUNNING);
 +	(void)proto_plumb(PF_INET, wf->ifp);
 +	if (ugg_wifi_ioreg_cb != NULL) {
 +		ugg_wifi_ioreg_cb(wf->self_mac);
 +	}
-+	printf("UGG WCNSS: attached BSD interface en0 (%02x:%02x:%02x:%02x:%02x:%02x)\n",
++	printf("UGG WCNSS: attached BSD en0 (%02x:%02x:%02x:%02x:%02x:%02x) eflags=0x%08x caps=0x%08x bpf=%d\n",
 +	    wf->self_mac[0], wf->self_mac[1], wf->self_mac[2],
-+	    wf->self_mac[3], wf->self_mac[4], wf->self_mac[5]);
++	    wf->self_mac[3], wf->self_mac[4], wf->self_mac[5],
++	    ifnet_eflags(wf->ifp), ifnet_capabilities_enabled(wf->ifp), bpf_rc);
 +}
 +
 +static bool
@@ -5082,7 +5174,7 @@ new file mode 100644
 +	wf->dhcp_ticks = 0;
 +	if (wf->ifp != NULL) {
 +		ifnet_set_flags(wf->ifp, 0, IFF_RUNNING);
-+		ugg_wifi_post_dl_link(false);
++		ugg_wifi_post_dl_link(wf, false);
 +	}
 +	uint8_t ld[32]; bzero(ld, sizeof(ld));
 +	uint32_t is_down = 1u; memcpy(ld, &is_down, 4);
@@ -5255,7 +5347,7 @@ new file mode 100644
 +	} else {
 +		ifnet_set_flags(wf->ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
 +	}
-+	ugg_wifi_post_dl_link(true);
++	ugg_wifi_post_dl_link(wf, true);
 +	uint32_t assoc_ok_st = 0u;
 +	uint8_t kev_ld[32]; bzero(kev_ld, sizeof(kev_ld));
 +	int32_t rssi32 = (int32_t)wf->ap_rssi, nf32 = -95, snr32 = rssi32 - nf32;
@@ -5372,7 +5464,15 @@ new file mode 100644
 +				if (wf->dhcp_state == 3u) {
 +					(void)ugg_wifi_apply_ipv4(wf, wf->dhcp_offer_ip, wf->dhcp_mask, wf->dhcp_gw,
 +					    wf->conf.has_dns ? wf->conf.dns_hbo : wf->dhcp_dns);
-+				} else if (wf->dhcp_state == 0u && wf->dhcp_ticks >= 5000u) {
++				} else if (wf->dhcp_state == 0u && wf->dhcp_ticks == 10000u) {
++					if (ugg_wifi_en0_has_ipv4()) {
++						wf->ip_configured = true;
++						printf("UGG WCNSS: en0 configured with IPv4 by configd/IPConfiguration\n");
++					} else {
++						printf("UGG WCNSS: nudging configd/IPConfiguration with KEV_DL_LINK_ON\n");
++						ugg_wifi_post_dl_link(wf, true);
++					}
++				} else if (wf->dhcp_state == 0u && wf->dhcp_ticks >= 25000u) {
 +					if (ugg_wifi_en0_has_ipv4()) {
 +						wf->ip_configured = true;
 +						printf("UGG WCNSS: en0 already configured with IPv4 by configd\n");
@@ -5381,10 +5481,10 @@ new file mode 100644
 +						wf->dhcp_state = 1u;
 +						uint32_t plen = ugg_dhcp_build_pkt(wf, 1u, wf->dhcp_pkt, sizeof(wf->dhcp_pkt));
 +						if (plen > 0) (void)ugg_tx_eth_over_wifi(wf, wf->dhcp_pkt, plen, false);
-+						printf("UGG WCNSS: DHCP DISCOVER sent (xid=0x%08x)\n", wf->dhcp_xid);
++						printf("UGG WCNSS: fallback DHCP DISCOVER sent (xid=0x%08x)\n", wf->dhcp_xid);
 +					}
 +				} else if ((wf->dhcp_state == 1u || wf->dhcp_state == 2u) &&
-+				    (wf->dhcp_ticks % 4000u) == 0u && wf->dhcp_ticks <= 28000u) {
++				    (wf->dhcp_ticks % 4000u) == 0u && wf->dhcp_ticks <= 48000u) {
 +					if (ugg_wifi_en0_has_ipv4()) {
 +						wf->ip_configured = true;
 +					} else {
