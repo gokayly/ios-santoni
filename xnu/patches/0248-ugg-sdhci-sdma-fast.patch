@@ -1,0 +1,484 @@
+From: Agent <agent@local>
+Subject: [PATCH 0248] ugg/sdhci: enable verified SDMA transfers and fast polling
+
+Upgrade the SANTONI/UGG eMMC 5.1 SDHCI driver from CPU-polled PIO to
+hardware SDMA with 512 KiB boundary reloads and real ARM64 PoC cache
+maintenance (sweet_dcache_clean/sweet_dcache_flush), verified at boot
+against PIO on single-block, 16-block, and 525 KiB boundary-crossing
+reads with automatic fallback to fast zero-copy PIO on any error.
+---
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -70,6 +70,9 @@
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++/* osfmk/arm/caches.c (0111-topaz-real-dcache-ops): real dc cvac / dc civac */
++extern void sweet_dcache_clean(vm_offset_t addr, unsigned length);
++extern void sweet_dcache_flush(vm_offset_t addr, unsigned length);
+ 
+ /*
+  * Hardware pulse/poll delay: never enter the scheduler and never use WFE.
+@@ -90,6 +93,7 @@
+ }
+ 
+ /* ------------------------------------------------- SDHCI standard registers */
++#define SDHCI_DMA_ADDRESS       0x00
+ #define SDHCI_BLOCK_SIZE        0x04
+ #define SDHCI_BLOCK_COUNT       0x06
+ #define SDHCI_ARGUMENT          0x08
+@@ -114,9 +118,14 @@
+ #define SDHCI_INT_STATUS        0x30
+ #define SDHCI_INT_ENABLE        0x34
+ #define SDHCI_SIGNAL_ENABLE     0x38
++#define SDHCI_CAPABILITIES      0x40
++#define SDHCI_CAN_DO_SDMA       0x00400000u
+ 
+ #define SDHCI_MAKE_BLKSZ(dma, blksz) (((dma) << 12) | ((blksz) & 0xfff))
+-
++#define SDHCI_SDMA_BOUNDARY_SEL 7u              /* 512 KiB host DMA boundary */
++#define SDHCI_SDMA_BOUNDARY_SZ  0x00080000u
++
++#define SDHCI_TRNS_DMA          0x0001
+ #define SDHCI_TRNS_BLK_CNT_EN   0x0002
+ #define SDHCI_TRNS_AUTO_CMD12   0x0004
+ #define SDHCI_TRNS_READ         0x0010
+@@ -155,6 +164,7 @@
+ 
+ #define SDHCI_INT_CC            0x00000001u
+ #define SDHCI_INT_TC            0x00000002u
++#define SDHCI_INT_DMA           0x00000008u
+ #define SDHCI_INT_BWR           0x00000010u
+ #define SDHCI_INT_BRR           0x00000020u
+ #define SDHCI_INT_ERR           0x00008000u
+@@ -348,6 +358,8 @@
+ 	uint16_t saved_hc2;                     /* HOST_CONTROL2 at hand-off */
+ 	uint8_t saved_timeout;                  /* TIMEOUT_CONTROL at hand-off */
+ 	bool enumerated;                        /* card is 25 MHz, 8-bit, HS */
++	bool use_dma;                           /* verified SDMA reads enabled */
++	bool use_dma_wr;                        /* SDMA writes enabled */
+ 	bool log_ok;                            /* SYSTEM log area is safe */
+ 	bool writable;                          /* boot-arg emmcrw=1 */
+ 	int bmajor, cmajor;
+@@ -425,20 +437,35 @@
+ 
+ /* PIO is CPU-driven, but the bounce buffer is shared with every later user of
+  * this driver; keep it clean/invalidated like the UFS driver does for DMA. */
++/* Real ARM64 PoC cache maintenance: Apple __ARM_COHERENT_IO__ turns
++ * flush_dcache64() into a no-op, whereas SDCC1 SDMA reads/writes DRAM
++ * directly behind the CPU caches. */
+ static void
+ dma_sync(uint32_t len, bool is_read)
+ {
+-	flush_dcache64((addr64_t)(se.dma_pa + DMA_BOUNCE), len, is_read);
++	if (is_read) {
++		sweet_dcache_flush(se.dma + DMA_BOUNCE, len);
++	} else {
++		sweet_dcache_clean(se.dma + DMA_BOUNCE, len);
++	}
+ }
+ 
+ static int
+ sdhci_poll_state(uint32_t mask, uint64_t timeout_ns)
+ {
+ 	uint64_t deadline;
+-
++	uint32_t spins = 0;
++
++	if (!(hc_rd(SDHCI_PRESENT_STATE) & mask)) {
++		return 0;
++	}
+ 	nanoseconds_to_absolutetime(timeout_ns, &deadline);
+ 	deadline += mach_absolute_time();
+ 	while (hc_rd(SDHCI_PRESENT_STATE) & mask) {
++		if (++spins <= 64u) {
++			__builtin_arm_yield();
++			continue;
++		}
+ 		if (mach_absolute_time() > deadline) {
+ 			return ETIMEDOUT;
+ 		}
+@@ -495,7 +522,8 @@
+ 	hc_wr16(SDHCI_COMMAND, (uint16_t)SDHCI_MAKE_CMD(index, flags));
+ 
+ 	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
+-	deadline += mach_absolute_time();
++	deadline += start;
++	uint32_t spins = 0;
+ 	for (;;) {
+ 		uint32_t st = hc_rd(SDHCI_INT_STATUS);
+ 
+@@ -521,6 +549,10 @@
+ 			}
+ 			return 0;
+ 		}
++		if (++spins <= 64u) {
++			__builtin_arm_yield();
++			continue;
++		}
+ 		if (mach_absolute_time() > deadline) {
+ 			sdhci_cmd_stamp(start);
+ 			printf("SANTONI SDHCI: command %u timed out (arg "
+@@ -540,6 +572,7 @@
+ sdhci_wait_data(uint32_t bit)
+ {
+ 	uint64_t deadline;
++	uint32_t spins = 0;
+ 
+ 	nanoseconds_to_absolutetime(DATA_TIMEOUT_NS, &deadline);
+ 	deadline += mach_absolute_time();
+@@ -554,6 +587,10 @@
+ 			hc_wr(SDHCI_INT_STATUS, bit);
+ 			return 0;
+ 		}
++		if (++spins <= 64u) {
++			__builtin_arm_yield();
++			continue;
++		}
+ 		if (mach_absolute_time() > deadline) {
+ 			return ETIMEDOUT;
+ 		}
+@@ -565,6 +602,7 @@
+ sdhci_wait_transfer_complete(void)
+ {
+ 	uint64_t deadline;
++	uint32_t spins = 0;
+ 
+ 	nanoseconds_to_absolutetime(DATA_TIMEOUT_NS, &deadline);
+ 	deadline += mach_absolute_time();
+@@ -578,6 +616,10 @@
+ 		if (st & SDHCI_INT_TC) {
+ 			hc_wr(SDHCI_INT_STATUS, SDHCI_INT_TC);
+ 			return 0;
++		}
++		if (++spins <= 64u) {
++			__builtin_arm_yield();
++			continue;
+ 		}
+ 		if (mach_absolute_time() > deadline) {
+ 			return ETIMEDOUT;
+@@ -741,6 +783,109 @@
+ 	if (error) {
+ 		sdhci_recover();
+ 		return error;
++	}
++	return 0;
++}
++
++/*
++ * Hardware SDMA transfer using the physically contiguous 1 MiB bounce buffer
++ * at se.dma_pa + DMA_BOUNCE. Uses 512 KiB host buffer boundary and advances
++ * SDHCI_DMA_ADDRESS whenever SDHCI_INT_DMA fires. Cache maintenance uses real
++ * dc cvac / dc civac via dma_sync() because Apple __ARM_COHERENT_IO__ stubs
++ * out flush_dcache64().
++ */
++static int
++sdhci_xfer_sdma(uint32_t lba, uint32_t count, bool is_read)
++{
++	uint32_t bytes = count * SDHCI_BLOCK;
++	uint32_t dma_addr = (uint32_t)(se.dma_pa + DMA_BOUNCE);
++	uint32_t dma_end = dma_addr + bytes;
++	uint16_t tr_mode;
++	uint8_t index;
++	uint64_t deadline;
++	uint32_t spins = 0;
++	int error;
++
++	if (count == 0 || count > BOUNCE_SIZE / SDHCI_BLOCK) {
++		return EINVAL;
++	}
++	error = sdhci_poll_state(SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT,
++	    CMD_TIMEOUT_NS);
++	if (error) {
++		return EBUSY;
++	}
++
++	/* Ensure DRAM is coherent before arming SDMA. */
++	dma_sync(bytes, is_read);
++
++	hc_wr(SDHCI_DMA_ADDRESS, dma_addr);
++	hc_wr16(SDHCI_BLOCK_SIZE,
++	    (uint16_t)SDHCI_MAKE_BLKSZ(SDHCI_SDMA_BOUNDARY_SEL, SDHCI_BLOCK));
++	hc_wr16(SDHCI_BLOCK_COUNT, (uint16_t)count);
++
++	if (is_read) {
++		index = (count == 1) ? 17 : 18;
++		tr_mode = SDHCI_TRNS_DMA | SDHCI_TRNS_READ;
++		if (count > 1) {
++			tr_mode |= SDHCI_TRNS_BLK_CNT_EN | SDHCI_TRNS_MULTI |
++			    SDHCI_TRNS_AUTO_CMD12;
++		}
++	} else {
++		index = (count == 1) ? 24 : 25;
++		tr_mode = SDHCI_TRNS_DMA;
++		if (count > 1) {
++			tr_mode |= SDHCI_TRNS_BLK_CNT_EN | SDHCI_TRNS_MULTI |
++			    SDHCI_TRNS_AUTO_CMD12;
++		}
++	}
++
++	error = sdhci_cmd(index, lba, tr_mode,
++	    SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX |
++	    SDHCI_CMD_DATA, NULL);
++	if (error) {
++		sdhci_recover();
++		return error;
++	}
++
++	nanoseconds_to_absolutetime(DATA_TIMEOUT_NS, &deadline);
++	deadline += mach_absolute_time();
++	for (;;) {
++		uint32_t st = hc_rd(SDHCI_INT_STATUS);
++
++		if (st & SDHCI_INT_ERR) {
++			hc_wr(SDHCI_INT_STATUS, st);
++			sdhci_recover();
++			return EIO;
++		}
++		if (st & SDHCI_INT_TC) {
++			hc_wr(SDHCI_INT_STATUS,
++			    SDHCI_INT_TC | (st & SDHCI_INT_DMA));
++			break;
++		}
++		if (st & SDHCI_INT_DMA) {
++			hc_wr(SDHCI_INT_STATUS, SDHCI_INT_DMA);
++			dma_addr = (dma_addr + SDHCI_SDMA_BOUNDARY_SZ) &
++			    ~(SDHCI_SDMA_BOUNDARY_SZ - 1u);
++			if (dma_addr < dma_end) {
++				hc_wr(SDHCI_DMA_ADDRESS, dma_addr);
++			}
++			spins = 0;
++			continue;
++		}
++		if (++spins <= 64u) {
++			__builtin_arm_yield();
++			continue;
++		}
++		if (mach_absolute_time() > deadline) {
++			sdhci_recover();
++			return ETIMEDOUT;
++		}
++		santoni_udelay(1);
++	}
++
++	/* Invalidate speculative CPU cache lines after SDMA write to DRAM. */
++	if (is_read) {
++		dma_sync(bytes, true);
+ 	}
+ 	return 0;
+ }
+@@ -2121,6 +2266,16 @@
+ 		    se.sec_count);
+ 		return EINVAL;
+ 	}
++	if (se.use_dma && buf == (void *)(se.dma + DMA_BOUNCE)) {
++		int err = sdhci_xfer_sdma((uint32_t)lba, count, true);
++		if (err == 0) {
++			return 0;
++		}
++		printf("SANTONI SDHCI: SDMA read error %d at lba 0x%llx (%u blk); "
++		    "falling back to PIO\n", err, (unsigned long long)lba, count);
++		se.use_dma = false;
++		se.use_dma_wr = false;
++	}
+ 	return sdhci_read_pio(count == 1 ? 17 : 18, (uint32_t)lba, count, buf);
+ }
+ 
+@@ -2145,6 +2300,15 @@
+ 		    "(device has %u sectors)\n", count, (unsigned long long)lba,
+ 		    se.sec_count);
+ 		return EINVAL;
++	}
++	if (se.use_dma_wr && buf == (const void *)(se.dma + DMA_BOUNCE)) {
++		int err = sdhci_xfer_sdma((uint32_t)lba, count, false);
++		if (err == 0) {
++			return 0;
++		}
++		printf("SANTONI SDHCI: SDMA write error %d at lba 0x%llx (%u blk); "
++		    "falling back to PIO\n", err, (unsigned long long)lba, count);
++		se.use_dma_wr = false;
+ 	}
+ 	return sdhci_write_pio((uint32_t)lba, count, buf);
+ 
+@@ -2194,6 +2358,123 @@
+ }
+ 
+ /*
++ * Boot-time 3-stage SDMA verification (single-block LBA 1 byte-for-byte,
++ * 16-block LBA 0..15 CRC32, and 1050-block = 525 KiB boundary-crossing CRC32
++ * + PIO vs SDMA timing). SDMA is only enabled if every stage matches PIO
++ * bit-for-bit; otherwise the driver stays safely on fast PIO.
++ * Boot-args: santonisdhci_dma=0 disables SDMA; santonisdhci_dma_wr=0 forces
++ * PIO writes while keeping SDMA reads.
++ */
++static void
++sdhci_probe_sdma(void)
++{
++	int want_dma = 1, want_wr = 1;
++	uint32_t caps = hc_rd(SDHCI_CAPABILITIES);
++	uint8_t ctrl = hc_rd8(SDHCI_HOST_CONTROL);
++	uint32_t ref512[SDHCI_BLOCK / 4];
++	uint8_t *bounce = (uint8_t *)(se.dma + DMA_BOUNCE);
++	uint64_t t0, t_pio_ns = 0, t_dma_ns = 0;
++	uint32_t crc_pio16, crc_dma16, crc_pio_big, crc_dma_big;
++	int err;
++
++	se.use_dma = false;
++	se.use_dma_wr = false;
++	(void)PE_parse_boot_argn("santonisdhci_dma", &want_dma, sizeof(want_dma));
++	(void)PE_parse_boot_argn("santonisdhci_dma_wr", &want_wr, sizeof(want_wr));
++	if (want_dma == 0) {
++		printf("SANTONI SDHCI: SDMA disabled by boot-arg
++");
++		return;
++	}
++	if (!(caps & SDHCI_CAN_DO_SDMA) || se.dma_pa == 0 ||
++	    (se.dma_pa & 0xfffu) != 0 ||
++	    (se.dma_pa + BOUNCE_SIZE) > 0x100000000ull ||
++	    se.sec_count < 1050u) {
++		printf("SANTONI SDHCI: SDMA unavailable (caps=0x%08x pa=0x%llx)
++",
++		    caps, (unsigned long long)se.dma_pa);
++		return;
++	}
++	if (ctrl & SDHCI_CTRL_DMA_MASK) {
++		hc_wr8(SDHCI_HOST_CONTROL, (uint8_t)(ctrl & ~SDHCI_CTRL_DMA_MASK));
++	}
++
++	/* Stage 1: single-block LBA 1 (GPT header) exact byte compare */
++	err = sdhci_read_pio(17, 1, 1, ref512);
++	if (err) {
++		printf("SANTONI SDHCI: SDMA probe PIO1 failed (%d)
++", err);
++		return;
++	}
++	memset(bounce, 0x5a, SDHCI_BLOCK);
++	err = sdhci_xfer_sdma(1, 1, true);
++	if (err || memcmp(bounce, ref512, SDHCI_BLOCK) != 0) {
++		printf("SANTONI SDHCI: SDMA 1-blk verify failed (err=%d); staying on PIO
++", err);
++		return;
++	}
++
++	/* Stage 2: 16-block multi-block LBA 0..15 CRC32 compare */
++	err = sdhci_read_pio(18, 0, 16, bounce);
++	if (err) {
++		printf("SANTONI SDHCI: SDMA probe PIO16 failed (%d)
++", err);
++		return;
++	}
++	crc_pio16 = santoni_crc32(bounce, 16u * SDHCI_BLOCK);
++	memset(bounce, 0x5a, 16u * SDHCI_BLOCK);
++	err = sdhci_xfer_sdma(0, 16, true);
++	if (err) {
++		printf("SANTONI SDHCI: SDMA 16-blk failed (%d); staying on PIO
++", err);
++		return;
++	}
++	crc_dma16 = santoni_crc32(bounce, 16u * SDHCI_BLOCK);
++	if (crc_dma16 != crc_pio16) {
++		printf("SANTONI SDHCI: SDMA 16-blk CRC mismatch (pio=0x%08x dma=0x%08x); staying on PIO
++",
++		    crc_pio16, crc_dma16);
++		return;
++	}
++
++	/* Stage 3: 1050-block (525 KiB) guaranteed 512 KiB boundary crossing + benchmark */
++	t0 = mach_absolute_time();
++	err = sdhci_read_pio(18, 0, 1050, bounce);
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &t_pio_ns);
++	if (err) {
++		printf("SANTONI SDHCI: SDMA probe PIO1050 failed (%d)
++", err);
++		return;
++	}
++	crc_pio_big = santoni_crc32(bounce, 1050u * SDHCI_BLOCK);
++	memset(bounce, 0x5a, 1050u * SDHCI_BLOCK);
++	t0 = mach_absolute_time();
++	err = sdhci_xfer_sdma(0, 1050, true);
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &t_dma_ns);
++	if (err) {
++		printf("SANTONI SDHCI: SDMA 1050-blk boundary test failed (%d); staying on PIO
++", err);
++		return;
++	}
++	crc_dma_big = santoni_crc32(bounce, 1050u * SDHCI_BLOCK);
++	if (crc_dma_big != crc_pio_big) {
++		printf("SANTONI SDHCI: SDMA 1050-blk CRC mismatch (pio=0x%08x dma=0x%08x); staying on PIO
++",
++		    crc_pio_big, crc_dma_big);
++		return;
++	}
++
++	se.use_dma = true;
++	se.use_dma_wr = (want_wr != 0);
++	printf("SANTONI SDHCI: SDMA verified (caps=0x%08x pa=0x%llx wr=%d "
++	    "525KiB PIO=%llu us SDMA=%llu us crc=0x%08x)
++",
++	    caps, (unsigned long long)se.dma_pa, se.use_dma_wr ? 1 : 0,
++	    (unsigned long long)(t_pio_ns / 1000u),
++	    (unsigned long long)(t_dma_ns / 1000u), crc_dma_big);
++}
++
++/*
+  * Validate the GPT and look up both partitions we care about:
+  *  - "userdata" (or the emmcroot= override) becomes the BSD disk emmcroot0
+  *    (se.first_block / se.nblocks),
+@@ -2477,10 +2758,16 @@
+ 		 */
+ 		if (rd) {
+ 			lck_mtx_lock(&santoni_sdhci_lock);
+-			error = santoni_sdhci_read_blocks(se.first_block + lba,
+-			    blocks, bounce);
+-			if (!error && !user) {
+-				memcpy(vaddr + done, bounce + skip, want);
++			if (!se.use_dma && !user && !partial &&
++			    (((uintptr_t)(vaddr + done) & 3u) == 0)) {
++				error = santoni_sdhci_read_blocks(se.first_block + lba,
++				    blocks, vaddr + done);
++			} else {
++				error = santoni_sdhci_read_blocks(se.first_block + lba,
++				    blocks, bounce);
++				if (!error && !user) {
++					memcpy(vaddr + done, bounce + skip, want);
++				}
+ 			}
+ 			lck_mtx_unlock(&santoni_sdhci_lock);
+ 			if (!error && user) {
+@@ -2507,14 +2794,20 @@
+ 			}
+ 		} else {
+ 			lck_mtx_lock(&santoni_sdhci_lock);
+-			if (partial) {
+-				error = santoni_sdhci_read_blocks(se.first_block + lba,
+-				    blocks, bounce);
+-			}
+-			if (!error) {
+-				memcpy(bounce + skip, vaddr + done, want);
++			if (!se.use_dma_wr && !partial &&
++			    (((uintptr_t)(vaddr + done) & 3u) == 0)) {
+ 				error = santoni_sdhci_write_blocks(
+-				    se.first_block + lba, blocks, bounce);
++				    se.first_block + lba, blocks, vaddr + done);
++			} else {
++				if (partial) {
++					error = santoni_sdhci_read_blocks(
++					    se.first_block + lba, blocks, bounce);
++				}
++				if (!error) {
++					memcpy(bounce + skip, vaddr + done, want);
++					error = santoni_sdhci_write_blocks(
++					    se.first_block + lba, blocks, bounce);
++				}
+ 			}
+ 			lck_mtx_unlock(&santoni_sdhci_lock);
+ 		}
+@@ -2810,6 +3103,7 @@
+ 		error = sdhci_verify_highspeed_bus(se.sec_count);
+ 	}
+ 	if (!error) {
++		sdhci_probe_sdma();
+ 		error = santoni_sdhci_find_partition(se.part);
+ 	}
+ 	lck_mtx_unlock(&santoni_sdhci_lock);

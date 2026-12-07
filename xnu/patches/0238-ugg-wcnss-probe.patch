@@ -48,7 +48,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,5989 @@
+@@ -0,0 +1,6004 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -2683,9 +2683,17 @@ new file mode 100644
 +    bool is_data, bool encrypt)
 +{
 +	if (wf == NULL || wf->dxe == 0 || len < 24u || len > UGG_TX_BUF_STRIDE) return false;
++	static bool tx_args_init;
++	static int txlow = 1, txring = 1, txpost = 0, txkick = 0, txgap = 0;
++	if (!tx_args_init) {
++		(void)PE_parse_boot_argn("uggwcnss_txlow", &txlow, sizeof(txlow));
++		(void)PE_parse_boot_argn("uggwcnss_txring", &txring, sizeof(txring));
++		(void)PE_parse_boot_argn("uggwcnss_txpost", &txpost, sizeof(txpost));
++		(void)PE_parse_boot_argn("uggwcnss_txkick", &txkick, sizeof(txkick));
++		(void)PE_parse_boot_argn("uggwcnss_txgap", &txgap, sizeof(txgap));
++		tx_args_init = true;
++	}
 +	bool is_low = is_data;
-+	int txlow = 1;
-+	(void)PE_parse_boot_argn("uggwcnss_txlow", &txlow, sizeof(txlow));
 +	if (txlow != 0) is_low = true;
 +	if (ugg_dbg_flags() & 64) ugg_crumb(31u);
 +	if (ugg_dbg_flags() & 32) return true;
@@ -2698,19 +2706,15 @@ new file mode 100644
 +	bool *busy        = is_low ? wf->txl_busy : wf->txh_busy;
 +	uint32_t *head    = is_low ? &wf->txl_head : &wf->txh_head;
 +
-+	int txring = 1;
-+	(void)PE_parse_boot_argn("uggwcnss_txring", &txring, sizeof(txring));
-+	int txpost = 0;
-+	(void)PE_parse_boot_argn("uggwcnss_txpost", &txpost, sizeof(txpost));
 +	if (txring == 1) {
 +		/* Single-slot mode: every TX reuses pair 0 exactly like the first TX */
-+		for (unsigned w = 0; w < 50u && busy[0]; w++) {
++		for (unsigned w = 0; w < 65u && busy[0]; w++) {
 +			ugg_dxe_reap_tx_ch(wf, is_low);
 +			if (!busy[0]) break;
-+			if (w < 5u) {
++			if (w < 20u) {
 +				uint64_t dl;
-+				clock_interval_to_deadline(50, NSEC_PER_USEC, &dl);
-+				while (mach_absolute_time() < dl) { }
++				clock_interval_to_deadline(20, NSEC_PER_USEC, &dl);
++				while (mach_absolute_time() < dl) { __builtin_arm_yield(); }
 +			} else {
 +				ugg_wcnss_sleep_ms(1);
 +			}
@@ -2805,10 +2809,6 @@ new file mode 100644
 +	uint32_t ch_off  = is_low ? UGG_DXE_TX_LOW_OFF : UGG_DXE_TX_HIGH_OFF;
 +	uint32_t ch_mask = is_low ? UGG_DXE_INT_CH0_MASK : UGG_DXE_INT_CH4_MASK;
 +
-+	int txkick = 0;
-+	(void)PE_parse_boot_argn("uggwcnss_txkick", &txkick, sizeof(txkick));
-+	int txgap = 0;
-+	(void)PE_parse_boot_argn("uggwcnss_txgap", &txgap, sizeof(txgap));
 +	if (txgap > 0 && tx_seq > 1u) {
 +		if (txgap > 200) txgap = 200;
 +		ugg_wcnss_sleep_ms((uint32_t)txgap);
@@ -2917,7 +2917,8 @@ new file mode 100644
 +
 +		vm_offset_t bva = wf->dma_va + buf_off + idx * UGG_RX_BUF_STRIDE;
 +		uint32_t    bpa = (uint32_t)(wf->dma_pa + buf_off + idx * UGG_RX_BUF_STRIDE);
-+		ugg_dma_sync(bva, UGG_PKT_SIZE);
++		uint32_t bd_sync = (uint32_t)((sizeof(struct ugg_rx_bd) + 63u) & ~63u);
++		ugg_dma_sync(bva, bd_sync);
 +
 +		struct ugg_rx_bd bd;
 +		memcpy(&bd, (const void *)bva, sizeof(bd));
@@ -2925,8 +2926,14 @@ new file mode 100644
 +
 +		uint32_t hoff = bd.pdu.mpdu_header_off;
 +		uint32_t mlen = bd.pdu.mpdu_len;
++		uint32_t sync_end = bd_sync;
 +		if (hoff >= sizeof(bd) && mlen >= 24u && hoff + mlen <= UGG_PKT_SIZE &&
 +		    bd.pdu.mpdu_data_off > hoff && !(bd.asf && !bd.esf)) {
++			sync_end = (hoff + mlen + 63u) & ~63u;
++			if (sync_end > UGG_PKT_SIZE) sync_end = UGG_PKT_SIZE;
++			if (sync_end > bd_sync) {
++				ugg_dma_sync(bva + bd_sync, sync_end - bd_sync);
++			}
 +			static bool logged_rx_pkt;
 +			if (!logged_rx_pkt) {
 +				logged_rx_pkt = true;
@@ -2945,8 +2952,8 @@ new file mode 100644
 +			}
 +		}
 +
-+		/* Re-arm RX buffer & descriptor */
-+		ugg_dma_sync(bva, UGG_PKT_SIZE);
++		/* Re-arm RX buffer & descriptor (only invalidate lines CPU read) */
++		ugg_dma_sync(bva, sync_end);
 +		slot->d.dst_addr_l = bpa;
 +		slot->d.fr_len     = UGG_PKT_SIZE;
 +		slot->d.ctrl       = ctrl_rx;
@@ -3935,7 +3942,8 @@ new file mode 100644
 +
 +		if (wf->ifp != NULL && elen >= ETHER_HDR_LEN && elen <= ETHER_MAX_LEN) {
 +			static uint32_t rx_pkt_log;
-+			if (rx_pkt_log < 40u) {
++			uint32_t rx_log_cap = ugg_dbg_flags() ? 40u : 8u;
++			if (rx_pkt_log < rx_log_cap) {
 +				ugg_log_eth_pkt("RX", ++rx_pkt_log, e, elen);
 +			}
 +			mbuf_t m = NULL;
@@ -4014,7 +4022,8 @@ new file mode 100644
 +	if (wf == NULL || wf->lock == NULL) return;
 +	unsigned drained = 0u;
 +	static uint32_t tx_pkt_log;
-+	for (unsigned i = 0; i < 32u; i++) {
++	uint32_t tx_log_cap = ugg_dbg_flags() ? 40u : 8u;
++	for (unsigned i = 0; i < 64u; i++) {
 +		lck_mtx_lock(wf->lock);
 +		if (wf->txq_count == 0u) {
 +			lck_mtx_unlock(wf->lock);
@@ -4032,7 +4041,7 @@ new file mode 100644
 +		}
 +		if (len >= 14u && len <= 1518u && wf->state == UGG_STA_UP) {
 +			mbuf_copydata(m, 0, len, wf->tx_eth);
-+			if (tx_pkt_log < 40u) {
++			if (tx_pkt_log < tx_log_cap) {
 +				ugg_log_eth_pkt("TX", ++tx_pkt_log, wf->tx_eth, (uint32_t)len);
 +			}
 +			if (ugg_tx_eth_over_wifi(wf, wf->tx_eth, (uint32_t)len, false)) {
@@ -5414,10 +5423,11 @@ new file mode 100644
 +		printf("UGG WCNSS: en0 ready (autoconn=%d, awaiting Settings Wi-Fi or /var/mobile/wifi.conf)\n", autoconn);
 +	}
 +
-+	/* Steady-state 1 ms data/control poll loop */
++	/* Steady-state data/control poll loop (zero-sleep during active RX/TX bursts) */
 +	uint32_t ticks = 0;
++	uint32_t busy_burst = 0;
 +	for (;;) {
-+		(void)ugg_dxe_poll_all(wf);
++		uint32_t rx_n = ugg_dxe_poll_all(wf);
 +		ugg_wlan_ctrl_poll_async(wf);
 +
 +		/* Service userland IO80211 requests queued from SIOCSA8211 */
@@ -5460,7 +5470,7 @@ new file mode 100644
 +				ugg_wifi_do_scan(wf, NULL, 0);
 +				(void)ugg_wifi_connect(wf);
 +			} else if (!wf->ip_configured) {
-+				wf->dhcp_ticks++;
++				if (busy_burst == 0u) wf->dhcp_ticks++;
 +				if (wf->dhcp_state == 3u) {
 +					(void)ugg_wifi_apply_ipv4(wf, wf->dhcp_offer_ip, wf->dhcp_mask, wf->dhcp_gw,
 +					    wf->conf.has_dns ? wf->conf.dns_hbo : wf->dhcp_dns);
@@ -5494,7 +5504,7 @@ new file mode 100644
 +					}
 +				}
 +			}
-+		} else if ((ticks % 15000u) == 14999u) {
++		} else if (busy_burst == 0u && (ticks % 15000u) == 14999u) {
 +			int autoconn = 1;
 +			(void)PE_parse_boot_argn("uggwcnss_autoconnect", &autoconn, sizeof(autoconn));
 +			if (autoconn && ugg_load_wifi_conf(wf)) {
@@ -5503,16 +5513,21 @@ new file mode 100644
 +			}
 +		}
 +
-+		ticks++;
-+		if (ticks == 10000u || (ticks % 30000u) == 0u) {
-+			printf("UGG WCNSS: en0 st=%u enc=%u ip=%u rxl=%llu rxh=%llu txl=%llu txh=%llu eth_rx=%llu eth_tx=%llu err=%llu\n",
-+			    (unsigned)wf->state, wf->data_encrypted ? 1u : 0u, wf->ip_configured ? 1u : 0u,
-+			    (unsigned long long)wf->cnt_rxl, (unsigned long long)wf->cnt_rxh,
-+			    (unsigned long long)wf->cnt_txl, (unsigned long long)wf->cnt_txh,
-+			    (unsigned long long)wf->cnt_rx_eth, (unsigned long long)wf->cnt_tx_eth,
-+			    (unsigned long long)wf->cnt_dxe_err);
-+		}
-+		if (wf->txq_count == 0u && !wf->req_scan && !wf->req_connect && !wf->req_disassoc) {
++		bool busy = (rx_n > 0u || wf->txq_count > 0u || wf->req_scan ||
++		    wf->req_connect || wf->req_disassoc);
++		if (busy && busy_burst < 64u) {
++			busy_burst++;
++		} else {
++			busy_burst = 0u;
++			ticks++;
++			if (ticks == 10000u || (ticks % 30000u) == 0u) {
++				printf("UGG WCNSS: en0 st=%u enc=%u ip=%u rxl=%llu rxh=%llu txl=%llu txh=%llu eth_rx=%llu eth_tx=%llu err=%llu\n",
++				    (unsigned)wf->state, wf->data_encrypted ? 1u : 0u, wf->ip_configured ? 1u : 0u,
++				    (unsigned long long)wf->cnt_rxl, (unsigned long long)wf->cnt_rxh,
++				    (unsigned long long)wf->cnt_txl, (unsigned long long)wf->cnt_txh,
++				    (unsigned long long)wf->cnt_rx_eth, (unsigned long long)wf->cnt_tx_eth,
++				    (unsigned long long)wf->cnt_dxe_err);
++			}
 +			ugg_wcnss_sleep_ms(1);
 +		}
 +	}
