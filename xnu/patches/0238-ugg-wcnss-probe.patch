@@ -48,7 +48,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,5659 @@
+@@ -0,0 +1,5723 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -108,6 +108,7 @@ new file mode 100644
 +    struct sockaddr *netmask, int flags, struct rtentry **ret_nrt);
 +extern void sweet_dcache_flush(vm_offset_t addr, unsigned length);
 +extern void santoni_log_flush_now(void);
++extern uint64_t mach_absolute_time(void);
 +extern int santoni_sdhci_write_log_blocks(uint64_t lba, uint32_t count, const void *buf);
 +extern uint64_t santoni_log_sys_first_block(void);
 +
@@ -2681,6 +2682,9 @@ new file mode 100644
 +{
 +	if (wf == NULL || wf->dxe == 0 || len < 24u || len > UGG_TX_BUF_STRIDE) return false;
 +	bool is_low = is_data;
++	int txlow = 0;
++	(void)PE_parse_boot_argn("uggwcnss_txlow", &txlow, sizeof(txlow));
++	if (txlow == 1) is_low = true;
 +	if (ugg_dbg_flags() & 64) ugg_crumb(31u);
 +	if (ugg_dbg_flags() & 32) return true;
 +	ugg_dxe_reap_tx_ch(wf, is_low);
@@ -2692,6 +2696,24 @@ new file mode 100644
 +	bool *busy        = is_low ? wf->txl_busy : wf->txh_busy;
 +	uint32_t *head    = is_low ? &wf->txl_head : &wf->txh_head;
 +
++	int txring = 0;
++	(void)PE_parse_boot_argn("uggwcnss_txring", &txring, sizeof(txring));
++	int txpost = 0;
++	(void)PE_parse_boot_argn("uggwcnss_txpost", &txpost, sizeof(txpost));
++	if (txring == 1) {
++		/* Single-slot mode: every TX reuses pair 0 exactly like the first TX */
++		for (unsigned w = 0; w < 50u && busy[0]; w++) {
++			ugg_dxe_reap_tx_ch(wf, is_low);
++			if (!busy[0]) break;
++			ugg_wcnss_sleep_ms(1);
++		}
++		if (busy[0]) {
++			printf("UGG WCNSS: TX_%s single-slot still busy, forcing reuse\n", is_low ? "L" : "H");
++			busy[0] = false;
++		}
++		*head = 0u;
++		if (is_low) wf->txl_tail = 0u; else wf->txh_tail = 0u;
++	}
 +	uint32_t pair = (*head) % n_pairs;
 +	if (busy[pair]) {
 +		wf->cnt_tx_full++;
@@ -2777,18 +2799,35 @@ new file mode 100644
 +
 +	int txkick = 0;
 +	(void)PE_parse_boot_argn("uggwcnss_txkick", &txkick, sizeof(txkick));
++	int txgap = 0;
++	(void)PE_parse_boot_argn("uggwcnss_txgap", &txgap, sizeof(txgap));
++	if (txgap > 0 && tx_seq > 1u) {
++		if (txgap > 200) txgap = 200;
++		ugg_wcnss_sleep_ms((uint32_t)txgap);
++	}
 +	bool trace_tx = (!is_low && tx_seq <= 3u) || (is_low && tx_seq <= 2u);
 +	if (trace_tx) {
-+		printf("UGG WCNSS: TX_%s #%llu pre pair=%u len=%u kick=%d st=0x%08x en=0x%08x raw=0x%08x nxt=0x%08x bd_c=0x%08x skb_c=0x%08x\n",
-+		    is_low ? "L" : "H", (unsigned long long)tx_seq, pair, len, txkick,
++		printf("UGG WCNSS: TX_%s #%llu pre pair=%u len=%u kick=%d ring=%d st=0x%08x en=0x%08x raw=0x%08x nxt=0x%08x bd=[%08x->%08x %08x] skb=[%08x->%08x %08x]\n",
++		    is_low ? "L" : "H", (unsigned long long)tx_seq, pair, len, txkick, txring,
 +		    w_rd32(wf->dxe, ch_off + UGG_DXE_CH_STATUS_OFF),
 +		    w_rd32(wf->dxe, UGG_DXE_REG_CH_EN),
 +		    w_rd32(wf->dxe, UGG_DXE_INT_SRC_RAW_REG),
 +		    w_rd32(wf->dxe, ch_off + UGG_DXE_CH_NEXT_DESC_OFF),
-+		    s_bd->d.ctrl, s_skb->d.ctrl);
++		    s_bd->d.src_addr_l, s_bd->d.phy_next_l, s_bd->d.ctrl,
++		    s_skb->d.src_addr_l, s_skb->d.phy_next_l, s_skb->d.ctrl);
 +		santoni_log_flush_now();
 +	}
 +
++	bool rearm = (txring == 1) || (txring == 2 && tx_seq > 1u);
++	if (rearm) {
++		/* Re-program the channel exactly like the first-ever TX */
++		w_wr32(wf->dxe, UGG_DXE_0_INT_CLR, ch_mask);
++		w_wr32(wf->dxe, UGG_DXE_0_INT_DONE_CLR, ch_mask);
++		w_wr32(wf->dxe, UGG_DXE_0_INT_ED_CLR, ch_mask);
++		w_wr32(wf->dxe, ch_off + UGG_DXE_CH_NEXT_DESC_OFF, ugg_dxe_slot_pa(wf, desc_off, pair * 2u));
++		w_wr32(wf->dxe, ch_off + UGG_DXE_CH_DEST_ADDR_OFF, wf->wq_tx);
++		__asm__ volatile("dsb sy" ::: "memory");
++	}
 +	if (!(ugg_dbg_flags() & 2) && txkick != 2) {
 +		if (txkick == 1 && tx_seq > 1u) {
 +			w_wr32(wf->dxe, UGG_DXE_ENCH_ADDR, ch_mask);
@@ -2798,19 +2837,32 @@ new file mode 100644
 +		}
 +	}
 +	if (ugg_dbg_flags() & 64) ugg_crumb(30u);
-+	if (trace_tx) {
-+		ugg_wcnss_sleep_ms(1);
++	bool crumbs = trace_tx && (ugg_dbg_flags() & 64);
++	if (trace_tx && txpost != 2) {
++		if (crumbs) ugg_crumb(32u);
++		if (txpost == 1) {
++			uint64_t dl;
++			clock_interval_to_deadline(1, NSEC_PER_MSEC, &dl);
++			while (mach_absolute_time() < dl) { }
++		} else {
++			ugg_wcnss_sleep_ms(1);
++		}
++		if (crumbs) ugg_crumb(33u);
 +		ugg_dma_sync((vm_offset_t)s_bd, 64u);
 +		ugg_dma_sync((vm_offset_t)s_skb, 64u);
-+		printf("UGG WCNSS: TX_%s #%llu post st=0x%08x en=0x%08x raw=0x%08x nxt=0x%08x csr=0x%08x bd_c=0x%08x skb_c=0x%08x\n",
++		uint32_t p_st  = w_rd32(wf->dxe, ch_off + UGG_DXE_CH_STATUS_OFF);
++		if (crumbs) ugg_crumb(34u);
++		uint32_t p_en  = w_rd32(wf->dxe, UGG_DXE_REG_CH_EN);
++		uint32_t p_raw = w_rd32(wf->dxe, UGG_DXE_INT_SRC_RAW_REG);
++		uint32_t p_nxt = w_rd32(wf->dxe, ch_off + UGG_DXE_CH_NEXT_DESC_OFF);
++		uint32_t p_csr = w_rd32(wf->dxe, UGG_DXE_REG_CSR_RESET);
++		if (crumbs) ugg_crumb(35u);
++		printf("UGG WCNSS: TX_%s #%llu post st=0x%08x en=0x%08x raw=0x%08x nxt=0x%08x csr=0x%08x bd_c=0x%08x skb_c=0x%08x ring=%d\n",
 +		    is_low ? "L" : "H", (unsigned long long)tx_seq,
-+		    w_rd32(wf->dxe, ch_off + UGG_DXE_CH_STATUS_OFF),
-+		    w_rd32(wf->dxe, UGG_DXE_REG_CH_EN),
-+		    w_rd32(wf->dxe, UGG_DXE_INT_SRC_RAW_REG),
-+		    w_rd32(wf->dxe, ch_off + UGG_DXE_CH_NEXT_DESC_OFF),
-+		    w_rd32(wf->dxe, UGG_DXE_REG_CSR_RESET),
-+		    s_bd->d.ctrl, s_skb->d.ctrl);
++		    p_st, p_en, p_raw, p_nxt, p_csr, s_bd->d.ctrl, s_skb->d.ctrl, txring);
++		if (crumbs) ugg_crumb(36u);
 +		santoni_log_flush_now();
++		if (crumbs) ugg_crumb(37u);
 +	}
 +	return true;
 +}
@@ -3053,8 +3105,10 @@ new file mode 100644
 +	req.hdr.msg_type   = UGG_HAL_CH_SWITCH_REQ;
 +	req.hdr.len        = sizeof(req);
 +	req.channel_number = ch;
-+	req.tx_mgmt_power  = 0xbfu;
-+	req.max_tx_power   = 0xbfu;
++	int txpwr = 0;
++	(void)PE_parse_boot_argn("uggwcnss_txpwr", &txpwr, sizeof(txpwr));
++	req.tx_mgmt_power  = (txpwr > 0 && txpwr <= 25) ? (uint8_t)txpwr : 0xbfu;
++	req.max_tx_power   = (txpwr > 0 && txpwr <= 25) ? (uint8_t)txpwr : 0xbfu;
 +	memcpy(req.self_sta_mac_addr, wf->self_mac, 6);
 +	uint32_t rlen = ugg_hal_call(wf, &req, sizeof(req), UGG_HAL_CH_SWITCH_RSP, 3000);
 +	uint32_t st = ugg_hal_rsp_status(wf->hal_rx, rlen);
@@ -3088,7 +3142,9 @@ new file mode 100644
 +	memcpy(req.self_sta_mac_addr, wf->self_mac, 6);
 +	req.secondary_channel_offset = 0u; /* PHY_SINGLE_CHANNEL_CENTERED */
 +	req.link_state               = UGG_HAL_LINK_PREASSOC;
-+	req.max_tx_power             = (int8_t)0xbf;
++	int txpwr = 0;
++	(void)PE_parse_boot_argn("uggwcnss_txpwr", &txpwr, sizeof(txpwr));
++	req.max_tx_power             = (txpwr > 0 && txpwr <= 25) ? (int8_t)txpwr : (int8_t)0xbf;
 +	uint32_t rlen = ugg_hal_call(wf, &req, sizeof(req), UGG_HAL_JOIN_RSP, 3000);
 +	return ugg_hal_rsp_status(wf->hal_rx, rlen) == 0u;
 +}
@@ -3199,7 +3255,9 @@ new file mode 100644
 +	b->ssid_len                  = 0u;
 +	b->action                    = update ? 1u : 0u;
 +	b->wcn36xx_hal_persona       = 0u; /* STA_MODE */
-+	b->max_tx_power              = 25;
++	int txpwr = 0;
++	(void)PE_parse_boot_argn("uggwcnss_txpwr", &txpwr, sizeof(txpwr));
++	b->max_tx_power              = (txpwr > 0 && txpwr <= 25) ? (int8_t)txpwr : 25;
 +	ugg_hal_fill_sta_v1(wf, &b->sta, has_peer, enc_type);
 +
 +	uint32_t rlen = ugg_hal_call(wf, req, req_len, UGG_HAL_CONFIG_BSS_RSP, 3000);
@@ -3260,6 +3318,7 @@ new file mode 100644
 +	wf->ucast_dpu_sign = rsp.uc_ucast_sig;
 +	printf("UGG WCNSS: CONFIG_STA(ver=%u enc=%u) OK sta_idx=%u bss_idx=%u dpu=%u sig=%u\n",
 +	    req->hdr.msg_version, enc_type, rsp.sta_index, rsp.bssid_index, rsp.dpu_index, rsp.uc_ucast_sig);
++	santoni_log_flush_now();
 +	return true;
 +}
 +
@@ -3285,6 +3344,7 @@ new file mode 100644
 +	uint32_t st = ugg_hal_rsp_status(wf->hal_rx, rlen);
 +	printf("UGG WCNSS: SET_STAKEY(sta=%u enc=%u idx=%u len=%u) st=%u\n",
 +	    wf->bss_sta_index, enc_type, keyidx, keylen, st);
++	santoni_log_flush_now();
 +	return st == 0u;
 +}
 +
@@ -3786,6 +3846,7 @@ new file mode 100644
 +			wf->aid          = aid;
 +			wf->assoc_ok     = (st == 0u);
 +			printf("UGG WCNSS: 802.11 ASSOC_RSP status=%u aid=%u\n", st, aid);
++			santoni_log_flush_now();
 +		} else if (fsub == 12u || fsub == 10u) { /* Deauth / Disassoc */
 +			uint16_t reason = (flen >= 26u) ? (uint16_t)((uint16_t)f[24] | ((uint16_t)f[25] << 8)) : 0u;
 +			printf("UGG WCNSS: AP sent %s reason=%u (state=%u)\n",
@@ -4426,6 +4487,7 @@ new file mode 100644
 +	init.name             = "en";
 +	init.unit             = 0;
 +	init.family           = IFNET_FAMILY_ETHERNET;
++	init.subfamily        = IFNET_SUBFAMILY_WIFI;
 +	init.type             = IFT_ETHER;
 +	init.output           = ugg_wifi_if_output;
 +	init.demux            = ether_demux;
@@ -4562,6 +4624,7 @@ new file mode 100644
 +	    (mask_hbo>>24)&255, (mask_hbo>>16)&255, (mask_hbo>>8)&255, mask_hbo&255,
 +	    (gw_hbo>>24)&255, (gw_hbo>>16)&255, (gw_hbo>>8)&255, gw_hbo&255,
 +	    (dns_hbo>>24)&255, (dns_hbo>>16)&255, (dns_hbo>>8)&255, dns_hbo&255, rerr);
++	santoni_log_flush_now();
 +	return true;
 +}
 +
@@ -5029,6 +5092,7 @@ new file mode 100644
 +	printf("UGG WCNSS: *** CONNECTED to '%.*s' (aid=%u enc=%s) ***\n",
 +	    (int)wf->ap_ssid_len, (const char *)wf->ap_ssid, wf->aid,
 +	    wf->data_encrypted ? "WPA2-CCMP" : "OPEN");
++	santoni_log_flush_now();
 +
 +	if (wf->ifp == NULL) {
 +		ugg_wifi_create_en0(wf);
