@@ -102,7 +102,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
 --- a/osfmk/arm/caches.c
 +++ b/osfmk/arm/caches.c
-@@ -561,37 +561,67 @@
+@@ -559,24 +559,42 @@
  void sweet_dcache_clean(vm_offset_t addr, unsigned length);
  void sweet_dcache_flush(vm_offset_t addr, unsigned length);
  
@@ -149,14 +149,14 @@ diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
 +			    :: "r"(va), "r"(va + 64UL), "r"(va + 128UL), "r"(va + 192UL) : "memory");
 +		}
 +		for (; va < end; va += 64UL) {
- 			__asm__ volatile ("dc cvac, %0" :: "r"(va) : "memory");
- 		}
-+	} else {
-+		for (; va < end; va += line) {
 +			__asm__ volatile ("dc cvac, %0" :: "r"(va) : "memory");
 +		}
++	} else {
++		for (; va < end; va += line) {
+ 			__asm__ volatile ("dc cvac, %0" :: "r"(va) : "memory");
+ 		}
  	}
- 	__builtin_arm_dsb(DSB_SY);
+@@ -584,13 +602,29 @@
  }
  
  void
