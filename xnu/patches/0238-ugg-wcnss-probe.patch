@@ -48,7 +48,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,5723 @@
+@@ -0,0 +1,5889 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -2392,6 +2392,7 @@ new file mode 100644
 +	uint8_t  ap_ssid[32];
 +	uint8_t  ap_ssid_len;
 +	uint8_t  ap_chan;
++	int8_t   ap_rssi;
 +	uint16_t ap_bintval;
 +	uint8_t  ap_dtim;
 +	bool     ap_is_wpa2;
@@ -2447,7 +2448,7 @@ new file mode 100644
 +	volatile bool req_connect;
 +	struct ugg_wifi_conf req_conf;
 +	volatile bool req_disassoc;
-+	uint8_t    a8211_scratch[5600];
++	uint8_t    a8211_scratch[12288];
 +
 +	/* Counters */
 +	uint64_t cnt_txl, cnt_txh, cnt_rxl, cnt_rxh;
@@ -2682,9 +2683,9 @@ new file mode 100644
 +{
 +	if (wf == NULL || wf->dxe == 0 || len < 24u || len > UGG_TX_BUF_STRIDE) return false;
 +	bool is_low = is_data;
-+	int txlow = 0;
++	int txlow = 1;
 +	(void)PE_parse_boot_argn("uggwcnss_txlow", &txlow, sizeof(txlow));
-+	if (txlow == 1) is_low = true;
++	if (txlow != 0) is_low = true;
 +	if (ugg_dbg_flags() & 64) ugg_crumb(31u);
 +	if (ugg_dbg_flags() & 32) return true;
 +	ugg_dxe_reap_tx_ch(wf, is_low);
@@ -2696,7 +2697,7 @@ new file mode 100644
 +	bool *busy        = is_low ? wf->txl_busy : wf->txh_busy;
 +	uint32_t *head    = is_low ? &wf->txl_head : &wf->txh_head;
 +
-+	int txring = 0;
++	int txring = 1;
 +	(void)PE_parse_boot_argn("uggwcnss_txring", &txring, sizeof(txring));
 +	int txpost = 0;
 +	(void)PE_parse_boot_argn("uggwcnss_txpost", &txpost, sizeof(txpost));
@@ -2705,7 +2706,13 @@ new file mode 100644
 +		for (unsigned w = 0; w < 50u && busy[0]; w++) {
 +			ugg_dxe_reap_tx_ch(wf, is_low);
 +			if (!busy[0]) break;
-+			ugg_wcnss_sleep_ms(1);
++			if (w < 5u) {
++				uint64_t dl;
++				clock_interval_to_deadline(50, NSEC_PER_USEC, &dl);
++				while (mach_absolute_time() < dl) { }
++			} else {
++				ugg_wcnss_sleep_ms(1);
++			}
 +		}
 +		if (busy[0]) {
 +			printf("UGG WCNSS: TX_%s single-slot still busy, forcing reuse\n", is_low ? "L" : "H");
@@ -3433,6 +3440,9 @@ new file mode 100644
 +	int rssi = -(100 - (int)((bd->phy_stat0 >> 24) & 0xffu));
 +	if (rssi > 0) rssi = -rssi;
 +	if (rssi < -120) rssi = -120;
++	if (wf->state == UGG_STA_UP && memcmp(bssid, wf->ap_bssid, 6) == 0) {
++		wf->ap_rssi = (int8_t)rssi;
++	}
 +
 +	uint16_t bintval = (uint16_t)((uint16_t)f[32] | ((uint16_t)f[33] << 8));
 +	uint16_t capab   = (uint16_t)((uint16_t)f[34] | ((uint16_t)f[35] << 8));
@@ -3893,8 +3903,10 @@ new file mode 100644
 +
 +		if (wf->ifp != NULL && elen >= ETHER_HDR_LEN && elen <= ETHER_MAX_LEN) {
 +			mbuf_t m = NULL;
-+			if (mbuf_allocpacket(MBUF_DONTWAIT, elen, NULL, &m) == 0 &&
-+			    mbuf_copyback(m, 0, elen, e, MBUF_DONTWAIT) == 0) {
++			unsigned int maxchunks = 1u;
++			if (mbuf_allocpacket(MBUF_DONTWAIT, elen, &maxchunks, &m) == 0 &&
++			    mbuf_copyback(m, 0, elen, e, MBUF_DONTWAIT) == 0 &&
++			    mbuf_len(m) >= ETHER_HDR_LEN) {
 +				struct ifnet_stat_increment_param stats;
 +				bzero(&stats, sizeof(stats));
 +				void *hdr = mbuf_data(m);
@@ -3937,6 +3949,7 @@ new file mode 100644
 +	wf->txq[(wf->txq_head + wf->txq_count) % UGG_WIFI_TXQ_LEN] = m;
 +	wf->txq_count++;
 +	lck_mtx_unlock(wf->lock);
++	thread_wakeup_one(&ugg_wcnss_sleep_chan);
 +	return 0;
 +}
 +
@@ -3944,7 +3957,7 @@ new file mode 100644
 +ugg_wifi_drain_txq(struct ugg_wifi_ctx *wf)
 +{
 +	if (wf == NULL || wf->lock == NULL) return;
-+	for (unsigned i = 0; i < 8u; i++) {
++	for (unsigned i = 0; i < 16u; i++) {
 +		lck_mtx_lock(wf->lock);
 +		if (wf->txq_count == 0u) {
 +			lck_mtx_unlock(wf->lock);
@@ -3995,15 +4008,20 @@ new file mode 100644
 +static void
 +ugg_wifi_post_kev(uint32_t event_code, const void *data, uint32_t len)
 +{
++	char ifname[16];
++	bzero(ifname, sizeof(ifname));
++	memcpy(ifname, "en0", 3);
 +	struct kev_msg msg;
 +	bzero(&msg, sizeof(msg));
-+	msg.vendor_code  = 1u;
-+	msg.kev_class    = 6u;
-+	msg.kev_subclass = 1u;
-+	msg.event_code   = event_code;
++	msg.vendor_code       = 1u; /* KEV_VENDOR_APPLE */
++	msg.kev_class         = 6u; /* KEV_IEEE80211_CLASS */
++	msg.kev_subclass      = 1u; /* KEV_APPLE80211_SUBCLASS */
++	msg.event_code        = event_code;
++	msg.dv[0].data_ptr    = ifname;
++	msg.dv[0].data_length = sizeof(ifname);
 +	if (data != NULL && len > 0u) {
-+		msg.dv[0].data_ptr    = __DECONST(void *, data);
-+		msg.dv[0].data_length = len;
++		msg.dv[1].data_ptr    = __DECONST(void *, data);
++		msg.dv[1].data_length = len;
 +	}
 +	(void)kev_post_msg(&msg);
 +}
@@ -4039,6 +4057,84 @@ new file mode 100644
 +	return (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) != 0u;
 +}
 +
++static inline uint32_t
++ugg_chan_flags(uint32_t ch)
++{
++	return (ch <= 11u) ? 0x8au : (ch <= 14u) ? 0x0au : 0x12u;
++}
++
++static void
++ugg_fill_scan_result(uint8_t *buf, const struct ugg_scan_ap *ap)
++{
++	bzero(buf, 0x48cu);
++	uint32_t one = 1u;
++	uint32_t ch = ap->chan ? (uint32_t)ap->chan : 1u;
++	uint32_t cflags = ugg_chan_flags(ch);
++	int16_t rssi = (int16_t)(ap->rssi ? ap->rssi : -55);
++	int16_t noise = -95;
++	int16_t snr = (int16_t)(rssi - noise);
++	uint16_t nv = 1u, flags = 1u, bint = ap->bintval ? ap->bintval : 100u;
++	int32_t age = 1;
++	memcpy(buf + 0x00, &one, 4);
++	memcpy(buf + 0x04, &one, 4);
++	memcpy(buf + 0x08, &ch, 4);
++	memcpy(buf + 0x0c, &cflags, 4);
++	memcpy(buf + 0x10, &nv, 2);
++	memcpy(buf + 0x12, &noise, 2);
++	memcpy(buf + 0x14, &snr, 2);
++	memcpy(buf + 0x16, &rssi, 2);
++	memcpy(buf + 0x18, &bint, 2);
++	memcpy(buf + 0x1a, &ap->capab, 2);
++	memcpy(buf + 0x1c, ap->bssid, 6);
++	buf[0x22] = ap->nrates;
++	for (uint8_t i = 0; i < ap->nrates && i < 15u; i++) {
++		int32_t mbps = (int32_t)((ap->rates[i] & 0x7fu) / 2u);
++		memcpy(buf + 0x24u + 4u * i, &mbps, 4);
++	}
++	buf[0x60] = ap->ssid_len;
++	if (ap->ssid_len > 0u && ap->ssid_len <= 32u) memcpy(buf + 0x61, ap->ssid, ap->ssid_len);
++	memcpy(buf + 0x84, &age, 4);
++	memcpy(buf + 0x88, &flags, 2);
++	uint16_t iel = (ap->ie_len <= 1024u) ? ap->ie_len : 1024u;
++	memcpy(buf + 0x8a, &iel, 2);
++	if (iel > 0u) memcpy(buf + 0x8c, ap->ie, iel);
++}
++
++static bool
++ugg_fill_cur_net(struct ugg_wifi_ctx *wf, uint8_t *buf)
++{
++	static struct ugg_scan_ap tmp;
++	if (wf->state != UGG_STA_UP) return false;
++	for (uint32_t i = 0; i < wf->cached_num_aps; i++) {
++		if (memcmp(wf->cached_aps[i].bssid, wf->ap_bssid, 6) == 0) {
++			tmp = wf->cached_aps[i];
++			if (wf->ap_rssi < 0) tmp.rssi = wf->ap_rssi;
++			ugg_fill_scan_result(buf, &tmp);
++			return true;
++		}
++	}
++	bzero(&tmp, sizeof(tmp));
++	memcpy(tmp.bssid, wf->ap_bssid, 6);
++	tmp.ssid_len = wf->ap_ssid_len;
++	if (tmp.ssid_len > 0u && tmp.ssid_len <= 32u) memcpy(tmp.ssid, wf->ap_ssid, tmp.ssid_len);
++	tmp.chan    = wf->ap_chan ? wf->ap_chan : 1u;
++	tmp.rssi    = (wf->ap_rssi < 0) ? wf->ap_rssi : -55;
++	tmp.bintval = wf->ap_bintval ? wf->ap_bintval : 100u;
++	tmp.capab   = wf->ap_is_wpa2 ? 0x0431u : 0x0421u;
++	tmp.is_wpa2 = wf->ap_is_wpa2;
++	uint32_t o = 0u;
++	tmp.ie[o++] = 0u; tmp.ie[o++] = tmp.ssid_len;
++	if (tmp.ssid_len > 0u) { memcpy(tmp.ie + o, tmp.ssid, tmp.ssid_len); o += tmp.ssid_len; }
++	tmp.ie[o++] = 3u; tmp.ie[o++] = 1u; tmp.ie[o++] = tmp.chan;
++	if (wf->ap_is_wpa2) {
++		memcpy(tmp.ie + o, wf->rsn_ie, sizeof(wf->rsn_ie));
++		o += (uint32_t)sizeof(wf->rsn_ie);
++	}
++	tmp.ie_len = (uint16_t)o;
++	ugg_fill_scan_result(buf, &tmp);
++	return true;
++}
++
 +static errno_t
 +ugg_wifi_a8211_get(struct ugg_wifi_ctx *wf, struct ugg_a8211req *req)
 +{
@@ -4047,32 +4143,48 @@ new file mode 100644
 +	uint32_t maxl = req->req_len;
 +	user_addr_t uptr = (user_addr_t)req->req_data;
 +	uint8_t *buf = wf->a8211_scratch;
++	static const uint8_t chs[21] = {
++		1,2,3,4,5,6,7,8,9,10,11,12,13,36,40,44,48,149,153,157,161
++	};
 +
 +	switch (t) {
-+	case 1u: { /* SSID */
-+		if (uptr == USER_ADDR_NULL || maxl < 40u) return EINVAL;
++	case 1u: { /* SSID: iOS 16 IO80211 passes raw 32B buffer (no 40B struct header) */
++		if (uptr == USER_ADDR_NULL || maxl == 0u) return EINVAL;
 +		lck_mtx_lock(wf->ioctl_lock);
-+		bzero(buf, 40u);
-+		uint32_t ver = 1u, slen = (wf->state == UGG_STA_UP) ? (uint32_t)wf->ap_ssid_len : 0u;
-+		memcpy(buf + 0, &ver, 4);
-+		memcpy(buf + 4, &slen, 4);
-+		if (slen > 0u && slen <= 32u) memcpy(buf + 8, wf->ap_ssid, slen);
-+		req->req_len = 40u;
-+		errno_t err = copyout(buf, uptr, 40u);
++		uint32_t slen = (wf->state == UGG_STA_UP) ? (uint32_t)wf->ap_ssid_len : 0u;
++		if (slen > 32u) slen = 32u;
++		errno_t err;
++		if (maxl < 40u) {
++			uint32_t cp = (slen < maxl) ? slen : maxl;
++			bzero(buf, maxl);
++			if (cp > 0u) memcpy(buf, wf->ap_ssid, cp);
++			req->req_len = cp;
++			err = copyout(buf, uptr, maxl);
++		} else {
++			bzero(buf, 40u);
++			uint32_t ver = 1u;
++			memcpy(buf + 0, &ver, 4);
++			memcpy(buf + 4, &slen, 4);
++			if (slen > 0u) memcpy(buf + 8, wf->ap_ssid, slen);
++			req->req_len = 40u;
++			err = copyout(buf, uptr, 40u);
++		}
 +		lck_mtx_unlock(wf->ioctl_lock);
 +		return err;
 +	}
-+	case 2u: { /* AUTH_TYPE */
++	case 2u: { /* AUTH_TYPE (16B: version, lower, upper, pad) */
 +		if (uptr == USER_ADDR_NULL || maxl < 12u) return EINVAL;
-+		uint32_t d[3] = { 1u, 1u, (wf->state == UGG_STA_UP && wf->ap_is_wpa2) ? 8u : 1u };
-+		req->req_len = 12u;
-+		return copyout(d, uptr, 12u);
++		uint32_t upper = (wf->state == UGG_STA_UP && wf->ap_is_wpa2) ? 8u : 0u;
++		uint32_t d[4] = { 1u, 1u, upper, 0u };
++		uint32_t cp = (maxl >= 16u) ? 16u : 12u;
++		req->req_len = cp;
++		return copyout(d, uptr, cp);
 +	}
 +	case 4u: { /* CHANNEL */
 +		if (uptr == USER_ADDR_NULL || maxl < 12u) return EINVAL;
 +		uint32_t ch = (wf->state == UGG_STA_UP && wf->ap_chan) ? (uint32_t)wf->ap_chan : (uint32_t)wf->oper_chan;
 +		if (ch == 0u) ch = 1u;
-+		uint32_t fl = (ch <= 14u) ? 0x0au : 0x12u;
++		uint32_t fl = ugg_chan_flags(ch);
 +		if (maxl >= 16u) {
 +			uint32_t d[4] = { 1u, 1u, ch, fl };
 +			req->req_len = 16u;
@@ -4115,51 +4227,19 @@ new file mode 100644
 +			return EIO;
 +		}
 +		const struct ugg_scan_ap *ap = &wf->cached_aps[wf->scan_cursor++];
-+		bzero(buf, 0x48cu);
-+		uint32_t one = 1u;
-+		uint32_t ch = ap->chan ? (uint32_t)ap->chan : 1u;
-+		uint32_t cflags = (ch <= 14u) ? 0x0au : 0x12u;
-+		int16_t rssi = (int16_t)ap->rssi;
-+		int16_t noise = -95;
-+		int16_t snr = (int16_t)(rssi - noise);
-+		uint16_t nv = 1u, flags = 1u, bint = ap->bintval ? ap->bintval : 100u;
-+		int32_t age = 1;
-+		memcpy(buf + 0x00, &one, 4);
-+		memcpy(buf + 0x04, &one, 4);
-+		memcpy(buf + 0x08, &ch, 4);
-+		memcpy(buf + 0x0c, &cflags, 4);
-+		memcpy(buf + 0x10, &nv, 2);
-+		memcpy(buf + 0x12, &noise, 2);
-+		memcpy(buf + 0x14, &snr, 2);
-+		memcpy(buf + 0x16, &rssi, 2);
-+		memcpy(buf + 0x18, &bint, 2);
-+		memcpy(buf + 0x1a, &ap->capab, 2);
-+		memcpy(buf + 0x1c, ap->bssid, 6);
-+		buf[0x22] = ap->nrates;
-+		for (uint8_t i = 0; i < ap->nrates && i < 15u; i++) {
-+			int32_t mbps = (int32_t)((ap->rates[i] & 0x7fu) / 2u);
-+			memcpy(buf + 0x24u + 4u * i, &mbps, 4);
-+		}
-+		buf[0x60] = ap->ssid_len;
-+		if (ap->ssid_len > 0u && ap->ssid_len <= 32u) memcpy(buf + 0x61, ap->ssid, ap->ssid_len);
-+		memcpy(buf + 0x84, &age, 4);
-+		memcpy(buf + 0x88, &flags, 2);
-+		uint16_t iel = (ap->ie_len <= 1024u) ? ap->ie_len : 1024u;
-+		memcpy(buf + 0x8a, &iel, 2);
-+		if (iel > 0u) memcpy(buf + 0x8c, ap->ie, iel);
++		ugg_fill_scan_result(buf, ap);
 +		req->req_len = 0x48cu;
 +		errno_t err = copyout(buf, uptr, 0x48cu);
 +		lck_mtx_unlock(wf->ioctl_lock);
 +		return err;
 +	}
-+	case 12u: { /* CARD_CAPABILITIES (13 bytes) */
-+		if (uptr == USER_ADDR_NULL || maxl < 13u) return EINVAL;
-+		uint8_t caps[13]; bzero(caps, sizeof(caps));
-+		uint32_t ver = 1u;
-+		memcpy(caps, &ver, 4);
-+		caps[4] = 0xffu; caps[5] = 0xffu; caps[6] = 0x3fu;
-+		req->req_len = 13u;
-+		return copyout(caps, uptr, 13u);
++	case 12u: { /* CARD_CAPABILITIES: raw 13B bitmap at offset 0 (no version header) */
++		if (uptr == USER_ADDR_NULL || maxl == 0u) return EINVAL;
++		uint8_t caps[16]; bzero(caps, sizeof(caps));
++		caps[0] = 0xffu; caps[1] = 0xffu; caps[2] = 0xefu; caps[3] = 0x3fu;
++		uint32_t cp = (maxl <= 13u) ? maxl : 13u;
++		req->req_len = cp;
++		return copyout(caps, uptr, cp);
 +	}
 +	case 13u: /* STATE */
 +		req->req_val = (wf->state == UGG_STA_UP) ? 4u : (wf->state >= UGG_STA_AUTH) ? 2u : 0u;
@@ -4176,23 +4256,31 @@ new file mode 100644
 +	case 15u: /* OP_MODE */
 +		req->req_val = 1u;
 +		return 0;
-+	case 16u: case 17u: { /* RSSI, NOISE */
-+		int32_t v = (t == 16u) ? -55 : -95;
++	case 16u: case 17u: { /* RSSI, NOISE (52B apple80211_rssi_data) */
++		int32_t v = (t == 16u) ? ((wf->state == UGG_STA_UP && wf->ap_rssi < 0) ? (int32_t)wf->ap_rssi : -55) : -95;
 +		req->req_val = (uint32_t)v;
++		if (uptr != USER_ADDR_NULL && maxl >= 52u) {
++			int32_t d[13]; bzero(d, sizeof(d));
++			d[0] = 1; d[1] = 1; d[2] = 0; /* version=1, num_radios=1, unit=dBm */
++			d[3] = v; d[7] = v; d[8] = v; d[12] = v;
++			req->req_len = 52u;
++			return copyout(d, uptr, 52u);
++		}
 +		if (uptr != USER_ADDR_NULL && maxl >= 16u) {
-+			uint32_t d[4] = { 1u, 0u, 1u, (uint32_t)v };
++			int32_t d[4] = { 1, 1, 0, v };
 +			req->req_len = 16u;
 +			return copyout(d, uptr, 16u);
 +		}
 +		return 0;
 +	}
-+	case 19u: { /* POWER */
++	case 19u: { /* POWER (24B apple80211_power_data) */
 +		uint32_t pw = wf->power_on ? 1u : 0u;
 +		req->req_val = pw;
 +		if (uptr != USER_ADDR_NULL && maxl >= 16u) {
-+			uint32_t d[4] = { 1u, 1u, pw, 0u };
-+			req->req_len = 16u;
-+			return copyout(d, uptr, 16u);
++			uint32_t d[6] = { 1u, 1u, pw, 0u, 0u, 0u };
++			uint32_t cp = (maxl >= 24u) ? 24u : 16u;
++			req->req_len = cp;
++			return copyout(d, uptr, cp);
 +		}
 +		return 0;
 +	}
@@ -4207,10 +4295,7 @@ new file mode 100644
 +			return err;
 +		}
 +		return 0;
-+	case 27u: { /* SUPPORTED_CHANNELS */
-+		static const uint8_t chs[21] = {
-+			1,2,3,4,5,6,7,8,9,10,11,12,13,36,40,44,48,149,153,157,161
-+		};
++	case 27u: case 254u: { /* SUPPORTED_CHANNELS, HW_SUPPORTED_CHANNELS */
 +		uint32_t cnt = wf->has_vht ? 21u : 13u;
 +		uint32_t need = 8u + cnt * 12u;
 +		if (uptr == USER_ADDR_NULL || maxl < 8u) return EINVAL;
@@ -4219,7 +4304,7 @@ new file mode 100644
 +		uint32_t ver = 1u;
 +		memcpy(buf, &ver, 4); memcpy(buf + 4, &cnt, 4);
 +		for (uint32_t i = 0; i < cnt; i++) {
-+			uint32_t c = chs[i], fl = (c <= 14u) ? 0x0au : 0x12u;
++			uint32_t c = chs[i], fl = ugg_chan_flags(c);
 +			memcpy(buf + 8u + i * 12u + 0u, &ver, 4);
 +			memcpy(buf + 8u + i * 12u + 4u, &c, 4);
 +			memcpy(buf + 8u + i * 12u + 8u, &fl, 4);
@@ -4230,34 +4315,77 @@ new file mode 100644
 +		lck_mtx_unlock(wf->ioctl_lock);
 +		return err;
 +	}
-+	case 43u: case 44u: case 51u: { /* DRIVER_VERSION, HARDWARE_VERSION, COUNTRY_CODE */
++	case 43u: case 44u: case 51u: { /* DRIVER_VERSION, HARDWARE_VERSION, COUNTRY_CODE: raw C string at +0 */
 +		const char *s = (t == 51u) ? "US" : (t == 44u) ? (wf->has_vht ? "WCN3680" : "WCN3620") : "wcn36xx-ugg";
-+		if (uptr == USER_ADDR_NULL || maxl < 12u) return EINVAL;
++		if (uptr == USER_ADDR_NULL || maxl == 0u) return EINVAL;
++		uint32_t cp = (maxl < 256u) ? maxl : 256u;
 +		uint32_t slen = (uint32_t)strlen(s);
-+		uint32_t cp = (maxl < 128u) ? maxl : 128u;
++		uint32_t n = (slen < cp) ? slen : (cp - 1u);
 +		lck_mtx_lock(wf->ioctl_lock);
 +		bzero(buf, cp);
-+		uint32_t ver = 1u; memcpy(buf, &ver, 4);
-+		if (t == 51u) {
-+			memcpy(buf + 4, s, slen);
-+		} else {
-+			memcpy(buf + 4, &slen, 4);
-+			if (8u + slen <= cp) memcpy(buf + 8, s, slen);
-+		}
++		if (n > 0u) memcpy(buf, s, n);
++		req->req_len = n;
 +		errno_t err = copyout(buf, uptr, cp);
 +		lck_mtx_unlock(wf->ioctl_lock);
 +		return err;
 +	}
-+	case 103u: case 156u: { /* CURRENT_NETWORK, LINK_CHANGED_EVENT_DATA */
++	case 103u: { /* CURRENT_NETWORK (0x48c apple80211_scan_result) */
++		if (uptr == USER_ADDR_NULL || maxl < 0x48cu) return EINVAL;
++		lck_mtx_lock(wf->ioctl_lock);
++		if (!ugg_fill_cur_net(wf, buf)) {
++			lck_mtx_unlock(wf->ioctl_lock);
++			return ENOTCONN;
++		}
++		req->req_len = 0x48cu;
++		errno_t err = copyout(buf, uptr, 0x48cu);
++		lck_mtx_unlock(wf->ioctl_lock);
++		return err;
++	}
++	case 106u: { /* RSSI_BOUNDS (16B: version, min, max, pad) */
++		if (uptr == USER_ADDR_NULL || maxl < 12u) return EINVAL;
++		int32_t d[4] = { 1, -90, -30, 0 };
++		uint32_t cp = (maxl >= 16u) ? 16u : 12u;
++		req->req_len = cp;
++		return copyout(d, uptr, cp);
++	}
++	case 156u: { /* LINK_CHANGED_EVENT_DATA */
 +		if (uptr != USER_ADDR_NULL && maxl >= 4u && maxl <= 512u) {
 +			lck_mtx_lock(wf->ioctl_lock);
 +			bzero(buf, maxl);
-+			uint32_t ver = 1u; memcpy(buf, &ver, 4);
++			uint32_t down = (wf->state == UGG_STA_UP) ? 0u : 1u;
++			int32_t rssi = (wf->state == UGG_STA_UP && wf->ap_rssi < 0) ? (int32_t)wf->ap_rssi : -55;
++			int32_t nf = -95, snr = rssi - nf;
++			memcpy(buf + 0, &down, 4);
++			if (maxl >= 8u)  memcpy(buf + 4, &rssi, 4);
++			if (maxl >= 16u) memcpy(buf + 12, &snr, 4);
++			if (maxl >= 20u) memcpy(buf + 16, &nf, 4);
 +			errno_t err = copyout(buf, uptr, maxl);
 +			lck_mtx_unlock(wf->ioctl_lock);
 +			return err;
 +		}
 +		return 0;
++	}
++	case 207u: { /* CHANNELS_INFO (iOS 16: 10016B = 0x2720, APPLE80211_MAX_CHANNELS=400) */
++		if (uptr == USER_ADDR_NULL || maxl < 0x2720u) return EINVAL;
++		lck_mtx_lock(wf->ioctl_lock);
++		bzero(buf, 0x2720u);
++		uint32_t ver = 1u;
++		uint16_t cnt = wf->has_vht ? 21u : 13u;
++		memcpy(buf + 0x00u, &ver, 4);
++		memcpy(buf + 0x0cu, &cnt, 2);
++		for (uint32_t i = 0; i < cnt; i++) {
++			uint8_t c = chs[i];
++			uint16_t cspec = (c <= 14u) ? (uint16_t)(c | 0x1000u) : (uint16_t)(c | 0xd000u);
++			uint32_t fl = ugg_chan_flags(c);
++			memcpy(buf + 0x0eu + 2u * i, &cspec, 2);
++			buf[0x32eu + i] = c;
++			buf[0x7deu + i] = (c >= 12u && c <= 14u) ? 1u : 0u;
++			memcpy(buf + 0x12d0u + 4u * i, &fl, 4);
++		}
++		req->req_len = 0x2720u;
++		errno_t err = copyout(buf, uptr, 0x2720u);
++		lck_mtx_unlock(wf->ioctl_lock);
++		return err;
 +	}
 +	case 359u: { /* HW_ADDR */
 +		if (uptr == USER_ADDR_NULL || maxl < 6u) return EINVAL;
@@ -4309,6 +4437,7 @@ new file mode 100644
 +		wf->scan_cursor = 0u;
 +		wf->req_scan = true;
 +		lck_mtx_unlock(wf->ioctl_lock);
++		thread_wakeup_one(&ugg_wcnss_sleep_chan);
 +		return 0;
 +	}
 +	case 19u: { /* POWER */
@@ -4361,10 +4490,12 @@ new file mode 100644
 +			    (int)nc.ssid_len, (const char *)nc.ssid, nc.psk_len, nc.has_pmk ? 1u : 0u);
 +		}
 +		lck_mtx_unlock(wf->ioctl_lock);
++		if (err == 0) thread_wakeup_one(&ugg_wcnss_sleep_chan);
 +		return err;
 +	}
 +	case 22u: /* DISASSOCIATE */
 +		wf->req_disassoc = true;
++		thread_wakeup_one(&ugg_wcnss_sleep_chan);
 +		return 0;
 +	case 90u: /* SCANCACHE_CLEAR */
 +		lck_mtx_lock(wf->ioctl_lock);
@@ -4430,6 +4561,28 @@ new file mode 100644
 +	case SIOCAIFADDR:
 +		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
 +		ret = 0;
++		break;
++	case SIOCGIFDEVMTU:
++		if (data == NULL) { ret = EINVAL; break; }
++		{
++			struct ifreq *ifr = (struct ifreq *)data;
++			ifr->ifr_devmtu.ifdm_current = (int)ifnet_mtu(ifp);
++			ifr->ifr_devmtu.ifdm_min     = ETHERMIN;
++			ifr->ifr_devmtu.ifdm_max     = ETHERMTU;
++		}
++		ret = 0;
++		break;
++	case SIOCSIFMTU:
++		if (data == NULL) { ret = EINVAL; break; }
++		{
++			struct ifreq *ifr = (struct ifreq *)data;
++			if (ifr->ifr_mtu < ETHERMIN || ifr->ifr_mtu > ETHERMTU) {
++				ret = EINVAL;
++			} else {
++				ifnet_set_mtu(ifp, (u_int32_t)ifr->ifr_mtu);
++				ret = 0;
++			}
++		}
 +		break;
 +	case SIOCSIFFLAGS:
 +	case SIOCADDMULTI:
@@ -4844,6 +4997,7 @@ new file mode 100644
 +
 +	uint32_t kev_st = 0u;
 +	ugg_wifi_post_kev(10u, &kev_st, sizeof(kev_st)); /* SCAN_DONE */
++	ugg_wifi_post_kev(15u, NULL, 0u); /* SCAN_CACHE_UPDATED */
 +
 +	printf("UGG WCNSS: SCAN complete: %u APs found (beacons=%llu rxh=%llu rxl=%llu txh=%llu err=%llu)\n",
 +	    wf->num_aps, (unsigned long long)wf->cnt_beacons,
@@ -4931,6 +5085,7 @@ new file mode 100644
 +		ugg_wifi_post_dl_link(false);
 +	}
 +	uint8_t ld[32]; bzero(ld, sizeof(ld));
++	uint32_t is_down = 1u; memcpy(ld, &is_down, 4);
 +	ugg_wifi_post_kev(2u, NULL, 0u);
 +	ugg_wifi_post_kev(3u, NULL, 0u);
 +	ugg_wifi_post_kev(4u, ld, sizeof(ld));
@@ -4967,6 +5122,7 @@ new file mode 100644
 +	wf->ap_ssid_len     = wf->conf.ssid_len;
 +	memcpy(wf->ap_ssid, wf->conf.ssid, wf->ap_ssid_len);
 +	wf->ap_chan         = ap->chan ? ap->chan : 1u;
++	wf->ap_rssi         = (ap->rssi < 0) ? ap->rssi : -55;
 +	wf->ap_bintval      = ap->bintval ? ap->bintval : 100u;
 +	wf->ap_dtim         = ap->dtim_period ? ap->dtim_period : 1u;
 +	wf->ap_is_wpa2      = ap->is_wpa2;
@@ -5100,7 +5256,13 @@ new file mode 100644
 +		ifnet_set_flags(wf->ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
 +	}
 +	ugg_wifi_post_dl_link(true);
++	uint32_t assoc_ok_st = 0u;
 +	uint8_t kev_ld[32]; bzero(kev_ld, sizeof(kev_ld));
++	int32_t rssi32 = (int32_t)wf->ap_rssi, nf32 = -95, snr32 = rssi32 - nf32;
++	memcpy(kev_ld + 4, &rssi32, 4);
++	memcpy(kev_ld + 12, &snr32, 4);
++	memcpy(kev_ld + 16, &nf32, 4);
++	ugg_wifi_post_kev(9u, &assoc_ok_st, sizeof(assoc_ok_st)); /* ASSOC_DONE */
 +	ugg_wifi_post_kev(2u, wf->ap_ssid, wf->ap_ssid_len);
 +	ugg_wifi_post_kev(3u, wf->ap_bssid, 6u);
 +	ugg_wifi_post_kev(4u, kev_ld, sizeof(kev_ld));
@@ -5116,6 +5278,7 @@ new file mode 100644
 +	(void)ugg_hal_set_link_st(wf, wf->ap_bssid, UGG_HAL_LINK_IDLE);
 +	wf->state = UGG_STA_IDLE;
 +	wf->data_encrypted = false;
++	{ uint32_t fail_st = 1u; ugg_wifi_post_kev(9u, &fail_st, sizeof(fail_st)); }
 +	return false;
 +}
 +
@@ -5182,6 +5345,7 @@ new file mode 100644
 +				uint32_t kev_st = 0u;
 +				wf->scan_cursor = 0u;
 +				ugg_wifi_post_kev(10u, &kev_st, sizeof(kev_st)); /* fast cached SCAN_DONE */
++				ugg_wifi_post_kev(15u, NULL, 0u);
 +			} else {
 +				ugg_wifi_do_scan(wf, slen ? sbuf : NULL, slen);
 +				wf->last_scan_ticks = ticks;
@@ -5248,7 +5412,9 @@ new file mode 100644
 +			    (unsigned long long)wf->cnt_rx_eth, (unsigned long long)wf->cnt_tx_eth,
 +			    (unsigned long long)wf->cnt_dxe_err);
 +		}
-+		ugg_wcnss_sleep_ms(1);
++		if (wf->txq_count == 0u && !wf->req_scan && !wf->req_connect && !wf->req_disassoc) {
++			ugg_wcnss_sleep_ms(1);
++		}
 +	}
 +}
 +

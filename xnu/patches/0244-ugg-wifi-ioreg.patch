@@ -41,7 +41,7 @@ diff --git a/iokit/Kernel/arm/UggWiFiNub.cpp b/iokit/Kernel/arm/UggWiFiNub.cpp
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/UggWiFiNub.cpp
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,143 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / WCN3620/3680) IORegistry Wi-Fi nubs.
 + *
@@ -50,9 +50,9 @@ new file mode 100644
 + * entry, then calls IORegistryEntryGetParentEntry to get IO80211Controller
 + * and __SCNetworkInterfaceCreateWithIONetworkInterfaceObject(iface) ->
 + * SCNetworkSetEstablishDefaultInterfaceConfiguration.
-+ * Interface properties MUST live only on IO80211Interface (not on the
-+ * parent IO80211Controller), otherwise IOServiceGetMatchingService can
-+ * return the controller instead of the interface.
++ * SystemConfiguration checks IOObjectConformsTo(parent, "IONetworkController"),
++ * so IO80211Controller inherits IOEthernetController -> IONetworkController ->
++ * IOService. Interface properties live ONLY on IO80211Interface.
 + */
 +#include <pexpert/arm64/board_config.h>
 +
@@ -65,6 +65,21 @@ new file mode 100644
 +#include <libkern/c++/OSBoolean.h>
 +#include <libkern/c++/OSData.h>
 +#include <string.h>
++
++class IONetworkController : public IOService {
++	OSDeclareDefaultStructors(IONetworkController);
++};
++OSDefineMetaClassAndStructors(IONetworkController, IOService);
++
++class IOEthernetController : public IONetworkController {
++	OSDeclareDefaultStructors(IOEthernetController);
++};
++OSDefineMetaClassAndStructors(IOEthernetController, IONetworkController);
++
++class IO80211Controller : public IOEthernetController {
++	OSDeclareDefaultStructors(IO80211Controller);
++};
++OSDefineMetaClassAndStructors(IO80211Controller, IOEthernetController);
 +
 +class IONetworkInterface : public IOService {
 +	OSDeclareDefaultStructors(IONetworkInterface);
@@ -81,11 +96,6 @@ new file mode 100644
 +};
 +OSDefineMetaClassAndStructors(IO80211Interface, IOEthernetInterface);
 +
-+class IO80211Controller : public IOService {
-+	OSDeclareDefaultStructors(IO80211Controller);
-+};
-+OSDefineMetaClassAndStructors(IO80211Controller, IOService);
-+
 +typedef void (*ugg_wifi_ioreg_cb_t)(const uint8_t mac[6]);
 +extern "C" void ugg_wifi_register_ioreg(ugg_wifi_ioreg_cb_t fn);
 +extern "C" void ugg_wifi_ioreg_init(void);
@@ -100,6 +110,9 @@ new file mode 100644
 +	svc->setProperty("IOInterfaceNamePrefix", "en");
 +	svc->setProperty("IOInterfaceUnit", (uint64_t)0, 32);
 +	svc->setProperty("IOInterfaceType", (uint64_t)6, 32);
++	svc->setProperty("IOMaxTransferUnit", (uint64_t)1500, 32);
++	svc->setProperty("IOInterfaceFlags", (uint64_t)0x8863, 32);
++	svc->setProperty("IOInterfaceState", (uint64_t)3, 32);
 +	svc->setProperty("IOBuiltin", kOSBooleanTrue);
 +	svc->setProperty("IOPrimaryInterface", kOSBooleanTrue);
 +	svc->setProperty("IO80211InterfaceRole", "Infrastructure");
@@ -136,6 +149,10 @@ new file mode 100644
 +	if (ctl != NULL && ctl->init()) {
 +		ctl->setName("wlan");
 +		ctl->setProperty("IOBuiltin", kOSBooleanTrue);
++		ctl->setProperty("IOVendor", "Qualcomm");
++		ctl->setProperty("IOModel", "WCN3620");
++		ctl->setProperty("IO80211DriverVersion", "wcn36xx-ugg");
++		ctl->setProperty("IO80211HardwareVersion", "WCN3620");
 +		OSData *md = OSData::withBytes(mac, 6);
 +		if (md != NULL) {
 +			ctl->setProperty("IOMACAddress", md);
@@ -153,7 +170,7 @@ new file mode 100644
 +			iface->attach(ctl);
 +			iface->registerService();
 +			ugg_wifi_ioreg_published = true;
-+			IOLog("UGG WCNSS: published IO80211Controller/IO80211Interface (IOInterfaceName=en0)\n");
++			IOLog("UGG WCNSS: published IONetworkController/IO80211Controller/IO80211Interface (IOInterfaceName=en0)\n");
 +		}
 +		OSSafeReleaseNULL(iface);
 +	}
