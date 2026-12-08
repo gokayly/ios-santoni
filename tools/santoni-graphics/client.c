@@ -153,8 +153,9 @@ uint32_t sgfx_submit(struct sgfx_client *c,const struct sgpu_graphics_wire_ib *i
     uint64_t output=0;
     if(!c->transport.call(c->transport.context,SG_GFX_SUBMIT,NULL,0,&output,1,&wire,sizeof(wire)))return 0;
     if(output!=c->submitted+1ull) {failed(c);return 0;}
-    for(unsigned i=0;i<nb;i++)resolved[i]->cpu_dirty=false;
-    c->submitted=(uint32_t)output;return c->submitted;
+    c->submitted=(uint32_t)output;
+    for(unsigned i=0;i<nb;i++) {resolved[i]->cpu_dirty=false;resolved[i]->last_submit_seq=c->submitted;}
+    return c->submitted;
 }
 void sgfx_close(struct sgfx_client *c)
 {

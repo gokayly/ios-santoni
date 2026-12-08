@@ -6,8 +6,8 @@
 #define SGFX_UI_SLOTS 1036u
 #define SGFX_UI_CONTEXTS 32u
 #define SGFX_UI_TEXTURES 512u
-#define SGFX_UI_TEXTURE_BUDGET (48u*1024u*1024u)
-#define SGFX_UI_TEXTURE_KEEP (32u*1024u*1024u)
+#define SGFX_UI_TEXTURE_BUDGET (96u*1024u*1024u)
+#define SGFX_UI_TEXTURE_KEEP (64u*1024u*1024u)
 struct sgfx_ui_context;
 struct sgfx_ui_group;
 struct sgfx_ui_macro {void *context;void *dispatch[SGFX_UI_SLOTS];};

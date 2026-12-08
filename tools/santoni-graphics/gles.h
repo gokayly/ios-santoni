@@ -15,6 +15,7 @@ struct sgfx_gles_context *sgfx_gles_create_shared_api(unsigned,struct sgfx_gles_
 bool sgfx_gles_retain(struct sgfx_gles_context *);
 unsigned sgfx_gles_api(const struct sgfx_gles_context *);
 bool sgfx_gles_status(const struct sgfx_gles_context *,uint32_t *,uint32_t *);
+bool sgfx_gles_wait_idle(const struct sgfx_gles_context *);
 bool sgfx_gles_current(struct sgfx_gles_context *);
 void sgfx_gles_destroy(struct sgfx_gles_context *);
 bool sgfx_gles_readback_proof(void);

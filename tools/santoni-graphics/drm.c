@@ -67,6 +67,12 @@ bool sgfx_drm_status(int fd,uint32_t *submitted,uint32_t *completed)
     else ok=false;
     pthread_mutex_unlock(&lock);return ok;
 }
+bool sgfx_drm_wait_idle(int fd)
+{
+    pthread_mutex_lock(&lock);bool ok=live(fd) && sgfx_msm_render_ready(&client);
+    if(ok && client.submitted!=client.completed)ok=sgfx_wait(&client,client.submitted);
+    pthread_mutex_unlock(&lock);return ok;
+}
 void *sgfx_drm_bo_map(int fd,uint64_t offset,size_t length)
 {
     pthread_mutex_lock(&lock);void *p=NULL;

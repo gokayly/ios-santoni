@@ -274,6 +274,9 @@ uint32_t sgfx_submit_commands(struct sgfx_client *c,const struct sgpu_graphics_w
     memset(result,0,sizeof(*result));
     if(!c || !c->initialized || c->failed || c->closed || !roots || !handles || !nr || nr>SGPU_GRAPHICS_UAPI_IBS ||
         !nh || nh>SGPU_GRAPHICS_UAPI_HANDLES) {result->error=SGFX_CMD_INPUT;return 0;}
+#if defined(__APPLE__)
+    uint64_t t_w0=command_now_us();
+#endif
     if(c->submitted!=c->completed && !sgfx_wait(c,c->submitted)) {result->error=SGFX_CMD_IO;return 0;}
 #if defined(__APPLE__)
     uint64_t t_start=command_now_us();
@@ -350,13 +353,14 @@ uint32_t sgfx_submit_commands(struct sgfx_client *c,const struct sgpu_graphics_w
     result->sequence=seq=sgfx_submit(c,output,count,ids,nh+w->copy_count);
     if(!seq) {command_fail(w,SGFX_CMD_IO);goto done;}
     result->submitted=true;
-    if(!sgfx_wait(c,seq)) {command_fail(w,SGFX_CMD_IO);goto done;}
-    result->completed=true;
+    /* Async submit: do not block waiting here; the next submit, BO alloc/free,
+     * WAIT_FENCE, or CPU_PREP on a busy BO will synchronize with the GPU. */
 #if defined(__APPLE__)
     {
         uint64_t t_end=command_now_us();
-        static uint64_t prof_cpu_us,prof_ioctl_us,prof_bos,prof_ibs;
+        static uint64_t prof_wait_us,prof_cpu_us,prof_ioctl_us,prof_bos,prof_ibs;
         static uint32_t prof_count,prof_total;
+        prof_wait_us+=t_start-t_w0;
         prof_cpu_us+=t_ioctl-t_start;
         prof_ioctl_us+=t_end-t_ioctl;
         prof_bos+=nh;
@@ -365,12 +369,12 @@ uint32_t sgfx_submit_commands(struct sgfx_client *c,const struct sgpu_graphics_w
         prof_total++;
         if(prof_count>=300u) {
             double inv=1.0/(double)prof_count;
-            fprintf(stderr,"UGG CMD: submits=%u avg_total=%.2fms (cpu=%.2fms ioctl=%.2fms) avg_bos=%u avg_ibs=%u\n",
-                prof_total,(double)(prof_cpu_us+prof_ioctl_us)*inv*0.001,
-                (double)prof_cpu_us*inv*0.001,(double)prof_ioctl_us*inv*0.001,
+            fprintf(stderr,"UGG CMD: submits=%u avg_total=%.2fms (wait=%.2fms cpu=%.2fms sub=%.2fms) avg_bos=%u avg_ibs=%u\n",
+                prof_total,(double)(prof_wait_us+prof_cpu_us+prof_ioctl_us)*inv*0.001,
+                (double)prof_wait_us*inv*0.001,(double)prof_cpu_us*inv*0.001,(double)prof_ioctl_us*inv*0.001,
                 (unsigned)(prof_bos/prof_count),(unsigned)(prof_ibs/prof_count));
             (void)fflush(stderr);
-            prof_cpu_us=prof_ioctl_us=prof_bos=prof_ibs=0;prof_count=0;
+            prof_wait_us=prof_cpu_us=prof_ioctl_us=prof_bos=prof_ibs=0;prof_count=0;
         }
     }
 #endif

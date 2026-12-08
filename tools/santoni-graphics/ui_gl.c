@@ -21,7 +21,17 @@ static bool gl_finish(void *context)
 {
     struct sgfx_ui_gl *c=context;
     if(!gl_current(c))return false;
-    glFinish();return gl_ok(c);
+    glFinish();
+    if(!gl_ok(c))return false;
+    if(!sgfx_gles_wait_idle(c->gles)) {c->failed=true;return false;}
+    return true;
+}
+static bool gl_wait_idle(void *context)
+{
+    struct sgfx_ui_gl *c=context;
+    if(!c || c->failed)return false;
+    if(!sgfx_gles_wait_idle(c->gles)) {c->failed=true;return false;}
+    return true;
 }
 struct pixel_state {GLint alignment,buffer,row_length,skip_rows,skip_pixels;};
 static bool pixel_begin(struct sgfx_ui_gl *c,bool pack,struct pixel_state *s)
@@ -118,7 +128,8 @@ bool sgfx_ui_gl_ops(struct sgfx_ui_gl *context,struct sgfx_ui_transfer_ops *ops)
     *ops=(struct sgfx_ui_transfer_ops){
         .context=context,.upload_rgba=gl_upload,.finish=gl_finish,
         .read_rgba=gl_readback,.fence_status=gl_fence,
-        .upload_direct=gl_upload_direct,.read_bgra=gl_readback_bgra
+        .upload_direct=gl_upload_direct,.read_bgra=gl_readback_bgra,
+        .wait_idle=gl_wait_idle
     };
     return true;
 }

@@ -69,9 +69,14 @@ int sgfx_msm_command(struct sgfx_client *c,unsigned long index,void *data,size_t
     case DRM_MSM_GEM_CPU_PREP: {
         if(size!=sizeof(struct drm_msm_gem_cpu_prep))return -EINVAL;
         struct drm_msm_gem_cpu_prep *p=data;
-        if(!msm_bo(c,p->handle) || !msm_time(&p->timeout) || !p->op || (p->op&~(MSM_PREP_READ|MSM_PREP_WRITE|MSM_PREP_NOSYNC)))return -EINVAL;
-        if((p->op&MSM_PREP_NOSYNC) && c->submitted!=c->completed)return -EBUSY;
-        if(p->op&MSM_PREP_WRITE)sgfx_mark_dirty(c,p->handle);
+        struct sgfx_bo *b=msm_bo(c,p->handle);
+        if(!b || !msm_time(&p->timeout) || !p->op || (p->op&~(MSM_PREP_READ|MSM_PREP_WRITE|MSM_PREP_NOSYNC)))return -EINVAL;
+        if(b->last_submit_seq<=c->completed) {
+            if(p->op&MSM_PREP_WRITE)b->cpu_dirty=true;
+            return 0;
+        }
+        if(p->op&MSM_PREP_NOSYNC)return -EBUSY;
+        if(p->op&MSM_PREP_WRITE)b->cpu_dirty=true;
         return sgfx_cpu_prep(c,p->handle)?0:-EIO;
     }
     case DRM_MSM_GEM_CPU_FINI: {
@@ -100,9 +105,8 @@ int sgfx_msm_command(struct sgfx_client *c,unsigned long index,void *data,size_t
         struct drm_msm_wait_fence *p=data;
         if(p->queueid || p->flags || !p->fence || !msm_time(&p->timeout) || p->fence>c->submitted)return -EINVAL;
         if(p->fence<=c->completed)return 0;
-        /* Submits below synchronously wait before returning. No caller can
-         * create an unbounded wait or fake a sync-file/signaled fence. */
-        return -ETIMEDOUT;
+        if(!p->timeout.tv_sec && !p->timeout.tv_nsec)return -ETIMEDOUT;
+        return sgfx_wait(c,p->fence)?0:-EIO;
     }
     case DRM_MSM_GEM_SUBMIT: {
         if(size!=sizeof(struct drm_msm_gem_submit))return -EINVAL;

@@ -21,7 +21,7 @@ struct sgfx_bo {
     uint32_t handle,gpu_va,bytes,flags;
     uint8_t *cpu;
     bool cpu_dirty;
-    uint32_t submit_seen,cmd_seen,msm_seen,copy_gen,copy_idx;
+    uint32_t submit_seen,cmd_seen,msm_seen,copy_gen,copy_idx,last_submit_seq;
 };
 struct sgfx_client {
     struct sgfx_transport transport;

@@ -87,6 +87,12 @@ static bool completed_fence(const struct sgfx_ui_transfer_ops *ops,uint32_t *seq
     if(!ops->fence_status(ops->context,&submitted,&completed) || submitted!=completed)return false;
     *sequence=submitted;return true;
 }
+static bool ensure_idle_fence(const struct sgfx_ui_transfer_ops *ops,uint32_t *sequence)
+{
+    if(completed_fence(ops,sequence))return true;
+    if(ops->wait_idle && ops->wait_idle(ops->context))return completed_fence(ops,sequence);
+    return false;
+}
 static void decode_row_to_rgba(const struct sgfx_ui_surface *s,unsigned row,uint8_t *dest)
 {
     const uint8_t *source=s->base+s->offset+(size_t)row*s->stride;
@@ -242,7 +248,7 @@ bool sgfx_ui_upload(const struct sgfx_ui_transfer_ops *ops,const struct sgfx_ui_
     size_t size=0;
     if(!transfer_ops(ops,false) || !sgfx_ui_surface_valid(surface,&size))return false;
     struct sgfx_ui_surface s=*surface;uint32_t sequence;
-    if(!completed_fence(ops,&sequence))return false;
+    if(!ensure_idle_fence(ops,&sequence))return false;
     /* Fast zero-copy direct upload for non-flipped BGRA / RGBA surfaces. */
     if(ops->upload_direct && !s.flip_y && !s.alpha_first && (s.stride&3u)==0u &&
         (s.format==SGFX_UI_BGRA || s.format==SGFX_UI_WRAPPED)) {
@@ -279,7 +285,7 @@ bool sgfx_ui_commit(const struct sgfx_ui_transfer_ops *ops,const struct sgfx_ui_
         (s.format==SGFX_UI_BGRA || (s.format==SGFX_UI_WRAPPED && (s.gl_format==0u || s.gl_format==0x80e1u)))) {
         int rc=ops->read_bgra(ops->context,s.width,s.height,s.stride,s.base+s.offset);
         if(rc>0) {
-            if(completed_fence(ops,&after) && after>=finished && after!=0) {
+            if(ensure_idle_fence(ops,&after) && after>=finished && after!=0) {
                 uint64_t t2=ui_surf_now_us();
                 pthread_mutex_lock(&staging_lock);
                 prof_finish_us+=t1-t0;prof_readback_us+=t2-t1;prof_commits++;
@@ -292,7 +298,7 @@ bool sgfx_ui_commit(const struct sgfx_ui_transfer_ops *ops,const struct sgfx_ui_
     }
     uint8_t *pixels=staging_acquire(size);if(!pixels)return false;
     bool ok=ops->read_rgba(ops->context,s.width,s.height,pixels) &&
-        completed_fence(ops,&after) && after>=finished && after!=0;
+        ensure_idle_fence(ops,&after) && after>=finished && after!=0;
     if(ok) {
         for(unsigned y=0;y<s.height;y++) {
             unsigned row=s.flip_y?s.height-1u-y:y;

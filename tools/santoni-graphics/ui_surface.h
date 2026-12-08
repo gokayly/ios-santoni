@@ -39,6 +39,8 @@ struct sgfx_ui_transfer_ops {
      * Return 1 on success, 0 to fall back to staging path, -1 on GL error. */
     int (*upload_direct)(void *,uint32_t,uint32_t,uint32_t,uint32_t,const uint8_t *);
     int (*read_bgra)(void *,uint32_t,uint32_t,uint32_t,uint8_t *);
+    /* Optional wait for any in-flight async GPU batch before CPU upload/check. */
+    bool (*wait_idle)(void *);
 };
 /* Apple BGR10_XR maps 8-bit SDR v to the exact XR code 384 + 2*v. */
 static inline uint8_t sgfx_ui_xr10_to_u8(uint32_t value)
