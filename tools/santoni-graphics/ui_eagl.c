@@ -272,10 +272,21 @@ static bool attach_surface(struct sgfx_ui_context *c,IOSurfaceRef surface,unsign
         (void)fflush(stderr);
     }
     if(surface && surf_fmt==0u && ++wrap_seen<=16) {
-        fprintf(stderr,"UGG EAGL: wrapped #%u %zux%zu bpe=%zu bpr=%zu gl_fmt=0x%x gl_type=0x%x inv=%d\n",
+        int nz=-1;uint32_t px0=0;
+        if(IOSurfaceLock(surface,kIOSurfaceLockReadOnly,NULL)==0) {
+            const uint8_t *b=(const uint8_t *)IOSurfaceGetBaseAddress(surface);
+            size_t bpr=IOSurfaceGetBytesPerRow(surface),h=IOSurfaceGetHeight(surface),al=IOSurfaceGetAllocSize(surface);
+            if(b && al) {
+                memcpy(&px0,b,al<4?al:4);
+                size_t scan=(h && bpr<=al/h)?bpr*h:al;
+                nz=0;for(size_t i=0;i<scan;i++)if(b[i]) {nz=1;break;}
+            }
+            (void)IOSurfaceUnlock(surface,kIOSurfaceLockReadOnly,NULL);
+        }
+        fprintf(stderr,"UGG EAGL: wrapped #%u %zux%zu bpe=%zu bpr=%zu gl_fmt=0x%x gl_type=0x%x inv=%d nz=%d px0=0x%08x\n",
             wrap_seen,IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),
             IOSurfaceGetBytesPerElement(surface),IOSurfaceGetBytesPerRow(surface),
-            gl_format,gl_type,(int)inverted);
+            gl_format,gl_type,(int)inverted,nz,px0);
         (void)fflush(stderr);
     }
     if(!sgfx_ui_bind(c) || !surface || (target!=GL_TEXTURE_2D && target!=GL_TEXTURE_RECTANGLE)) {
