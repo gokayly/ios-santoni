@@ -1,18 +1,22 @@
 From: Santoni Custom <santoni@local>
-Subject: [PATCH 0253] santoni: lower-bank 1.5GB GPU/start.s, scaled 32bpp MDP5 flip, Redmi 4X HPHR+AW87319 audio, cache rootfs installer
+Subject: [PATCH 0253] santoni-v61: 1.5GB GPU/start.s, fast stp+cvac MDP5 flip, 0xe155 mipmap fix, AW87319 audio, Iris XO autodetect, RPM fix, 512-entry installer
 
-Board adaptation for Xiaomi Redmi 4X (santoni, 3GB RAM, MSM8940, PM8937, AW87319):
+Board adaptation & fixes for Xiaomi Redmi 4X (santoni, 3GB RAM, MSM8940, PM8937, AW87319):
 1. bsd/dev/santoni_gpu_core.h: SGPU_DMA_MIN = 0x20000000ull for 1472 MiB lower DRAM bank.
 2. osfmk/arm64/start.s: zero all 8 bootstrap pagetable pages and map clean L1[2] L2 splash
-   (0x90000000..0x90400000) when PHYS_BASE < 0x80000000 (zero speculative XPU faults).
-3. iokit/Kernel/arm/SweetFramebuffer.cpp: enable 32-bpp BGRX8888 MDP5 hardware page flip
-   even when fScalePanel == true (828x1792 -> 720x1280) with RGB0/VIG0/DMA0 auto-detect,
-   fast 32-bit LUT scaler, directPresent guard for scaled mode, and instant IOSurface release.
-4. bsd/dev/ugg_audio.c: enable Redmi 4X speaker path (Digital RX2 + Analog HPHR DAC/PA +
-   TLMM GPIO 129 LOW + GPIO 124 reset + AW87319 Class-K PA over bit-bang I2C2 GPIO 6/7 @ 0x58).
-5. bsd/dev/ugg_audio.c + bsd/vfs/vfs_syscalls.c + bsd/kern/bsd_init.c: one-shot native
-   Apple HFSX rootfs installer reading SNTIINST bundle from unused GPT "cache" partition
-   before launchd starts.
+   (0x90000000..0x90400000) when PHYS_BASE < 0x80000000.
+3. bsd/dev/santoni_gpu_raster.c: validate RB_MRT_0 / DEPTH / STENCIL ownership against
+   actual rendered footprint pitch*(bottom+1) <= layer instead of full array_pitch so
+   CoreAnimation mipmap/blur pyramid FBOs (0xe155 err=5) succeed cleanly without corruption.
+4. iokit/Kernel/arm/SweetFramebuffer.cpp: 32-bpp BGRX8888 MDP5 HW page flip in scaled
+   828x1792->720x1280 mode with 16px stp + inline dc cvac scaler (skips redundant cache pass)
+   and instant IOSurface hold release.
+5. bsd/dev/ugg_audio.c: Redmi 4X speaker path (Digital RX2 + Analog HPHR DAC/PA + GPIO 129
+   LOW + GPIO 124 reset + AW87319 Class-K PA over bit-bang I2C2 GPIO 6/7 @ 0x58).
+6. bsd/dev/ugg_wcnss.c + bsd/dev/santoni_sdhci.c: Xiaomi santoni Iris chip ID & 19.2/48MHz
+   XO auto-detect (+0x1134) + stop touch thread from draining/colliding on rpm_requests SMD.
+7. bsd/dev/ugg_audio.c + bsd/vfs/vfs_syscalls.c + bsd/kern/bsd_init.c: native Apple HFSX
+   one-shot installer (SNTIINST v61, up to 512 entries) from unused GPT "cache" partition.
 ---
 diff --git a/bsd/dev/santoni_gpu_core.h b/bsd/dev/santoni_gpu_core.h
 index 161e7e3..2859875 100644
@@ -27,8 +31,82 @@ index 161e7e3..2859875 100644
  #define SGPU_DMA_END 0x100000000ull
  #define SGPU_VA_BASE 0x01000000u
  #define SGPU_PM4_VA (SGPU_VA_BASE + 0x00000u)
+diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
+index e111761..eb57039 100644
+--- a/bsd/dev/santoni_gpu_raster.c
++++ b/bsd/dev/santoni_gpu_raster.c
+@@ -135,12 +135,13 @@ static bool SGPU_RASTER_FN sgpu_raster_target(struct sgpu_raster_context *c,bool
+             return sgpu_raster_fail(c,RASTER_TARGET,0xe152,VALUE(c,RB_MRT_0_BUF_INFO),0x20);
+         uint32_t bpp=sgpu_raster_rb_fmt_bpp(VALUE(c,RB_MRT_0_BUF_INFO)&0xffu);
+         uint64_t pitch=(uint64_t)VALUE(c,RB_MRT_0_PITCH)<<6,layer=(uint64_t)VALUE(c,RB_MRT_0_ARRAY_PITCH)<<6;
++        uint64_t need=pitch*(bottom+1);
+         if(!bpp || !pitch || pitch>UINT32_MAX || !layer || layer>UINT32_MAX ||
+-            (VALUE(c,RB_MRT_0_BASE_LO)&63u) || (uint64_t)(right+1)*bpp>pitch || pitch*(bottom+1)>layer ||
+-            !sgpu_raster_owned(c,VALUE(c,RB_MRT_0_BASE_LO),layer,true,&c->target_handle))
++            (VALUE(c,RB_MRT_0_BASE_LO)&63u) || (uint64_t)(right+1)*bpp>pitch || need>layer ||
++            !sgpu_raster_owned(c,VALUE(c,RB_MRT_0_BASE_LO),need,true,&c->target_handle))
+             return sgpu_raster_fail(c,RASTER_TARGET,0xe155,VALUE(c,RB_MRT_0_BASE_LO),(uint32_t)layer);
+         sgpu_raster_mark_written(c,c->target_handle);
+-        c->target_va=VALUE(c,RB_MRT_0_BASE_LO);c->pitch=(uint32_t)pitch;c->layer_bytes=(uint32_t)layer;
++        c->target_va=VALUE(c,RB_MRT_0_BASE_LO);c->pitch=(uint32_t)pitch;c->layer_bytes=(uint32_t)need;
+     } else {
+         c->target_handle=0;c->target_va=0;c->pitch=0;c->layer_bytes=0;
+     }
+@@ -153,8 +154,9 @@ static bool SGPU_RASTER_FN sgpu_raster_target(struct sgpu_raster_context *c,bool
+         uint64_t zlayer=HAVE(c,RB_DEPTH_BUFFER_ARRAY_PITCH)?((uint64_t)VALUE(c,RB_DEPTH_BUFFER_ARRAY_PITCH)<<6):0u;
+         uint32_t zbase=HAVE(c,RB_DEPTH_BUFFER_BASE_LO)?VALUE(c,RB_DEPTH_BUFFER_BASE_LO):0u;
+         uint32_t z_handle=0;
+-        if((z_active && (!zbpp || !zpitch || !zlayer || (uint64_t)(right+1)*zbpp>zpitch || zpitch*(bottom+1)>zlayer)) ||
+-            !zbase || !sgpu_raster_owned(c,zbase,zlayer?zlayer:4096u,true,&z_handle))
++        uint64_t zneed=z_active?(zpitch*(bottom+1)):4096u;
++        if((z_active && (!zbpp || !zpitch || !zlayer || (uint64_t)(right+1)*zbpp>zpitch || zneed>zlayer)) ||
++            !zbase || !sgpu_raster_owned(c,zbase,zneed,true,&z_handle))
+             return sgpu_raster_fail(c,RASTER_TARGET,0xe1b3,zbase,dfmt);
+         if(z_active)sgpu_raster_mark_written(c,z_handle);
+     }
+@@ -165,9 +167,10 @@ static bool SGPU_RASTER_FN sgpu_raster_target(struct sgpu_raster_context *c,bool
+         uint64_t spitch=HAVE(c,RB_STENCIL_PITCH)?((uint64_t)VALUE(c,RB_STENCIL_PITCH)<<6):0u;
+         uint64_t slayer=HAVE(c,RB_STENCIL_ARRAY_PITCH)?((uint64_t)VALUE(c,RB_STENCIL_ARRAY_PITCH)<<6):0u;
+         uint32_t sbase=HAVE(c,RB_STENCIL_BASE_LO)?VALUE(c,RB_STENCIL_BASE_LO):0u,s_handle=0;
++        uint64_t sneed=(s_active && sep_s)?(spitch*(bottom+1)):4096u;
+         if(!sbase || (HAVE(c,RB_STENCIL_BASE_HI) && VALUE(c,RB_STENCIL_BASE_HI)) ||
+-            (s_active && sep_s && (!spitch || !slayer || (uint64_t)(right+1)>spitch || spitch*(bottom+1)>slayer)) ||
+-            !sgpu_raster_owned(c,sbase,slayer?slayer:4096u,true,&s_handle))
++            (s_active && sep_s && (!spitch || !slayer || (uint64_t)(right+1)>spitch || sneed>slayer)) ||
++            !sgpu_raster_owned(c,sbase,sneed,true,&s_handle))
+             return sgpu_raster_fail(c,RASTER_TARGET,0xe1c2,sbase,(uint32_t)slayer);
+         if(s_active)sgpu_raster_mark_written(c,s_handle);
+     }
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index 3af278b..6050f13 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -5245,6 +5245,11 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 		else printf("SANTONI TOUCH: probe failed (unexpected data)\n");
+ 	}
+ 	int last_rc = prc;
++	/* If touch already probed cleanly, rails are up: never collide with
++	 * ugg_wcnss/ugg_audio on the shared rpm_requests SMD channel. */
++	if (prc >= 0) {
++		rails_ok = true;
++	}
+ 
+ 	bool active[10] = {false};
+ 	int last_x[10] = {0};
+@@ -5252,9 +5257,8 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 	unsigned int tick = 0, nack = 0, bad = 0, reports = 0;
+ 
+ 	for (;;) {
+-		/* One-line status every 2 s: a single photo of the boot
+-		 * console shows exactly where the touch bring-up stands. */
+-		if ((tick % 200) == 0) {
++		/* Periodic status every 30 s to avoid log noise. */
++		if ((tick % 3000) == 0) {
+ 			printf("SANTONI DIAG: rpm ch=%d open=%d L10=%d L5=%d "
+ 			    "rxst=%u fifo h/t=%u,%u pmicL5=%02x pmicL10=%02x "
+ 			    "probe=%d nack=%u bad=%u rep=%u\n",
 diff --git a/bsd/dev/ugg_audio.c b/bsd/dev/ugg_audio.c
-index 1d10c86..ba4aa6e 100644
+index 1d10c86..7f6de1f 100644
 --- a/bsd/dev/ugg_audio.c
 +++ b/bsd/dev/ugg_audio.c
 @@ -1609,6 +1609,198 @@ aud_q6afe_set_clocks(void)
@@ -379,7 +457,7 @@ index 1d10c86..ba4aa6e 100644
 +	if (ctx == NULL) {
 +		return;
 +	}
-+	static const char *marker = "/usr/local/lib/santoni-v60.done";
++	static const char *marker = "/usr/local/lib/santoni-v61.done";
 +	vnode_t mvp = NULLVP;
 +	if (vnode_open(marker, FREAD, 0, 0, &mvp, ctx) == 0) {
 +		(void)vnode_close(mvp, FREAD, ctx);
@@ -434,7 +512,7 @@ index 1d10c86..ba4aa6e 100644
 +	}
 +	struct santoni_stage_hdr hdr;
 +	memcpy(&hdr, blk, sizeof(hdr));
-+	if (memcmp(hdr.magic, "SNTIINST", 8) != 0 || hdr.version != 60u || hdr.count == 0 || hdr.count > 64u) {
++	if (memcmp(hdr.magic, "SNTIINST", 8) != 0 || hdr.version != 61u || hdr.count == 0 || hdr.count > 512u) {
 +		vfs_context_rele(ctx);
 +		return;
 +	}
@@ -513,7 +591,7 @@ index 1d10c86..ba4aa6e 100644
 +	if (installed == hdr.count) {
 +		vnode_t dvp = NULLVP;
 +		if (vnode_open(marker, O_CREAT | FWRITE | O_TRUNC, 0644, 0, &dvp, ctx) == 0) {
-+			char okstr[4] = { 'v', '6', '0', '\n' };
++			char okstr[4] = { 'v', '6', '1', '\n' };
 +			int resid = 0;
 +			(void)vn_rdwr(UIO_WRITE, dvp, okstr, 4, 0,
 +			    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
@@ -525,6 +603,87 @@ index 1d10c86..ba4aa6e 100644
 +}
 +
  #endif /* ARM64_BOARD_CONFIG_SANTONI */
+diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
+index ee7c51c..e2e3061 100644
+--- a/bsd/dev/ugg_wcnss.c
++++ b/bsd/dev/ugg_wcnss.c
+@@ -867,13 +867,11 @@ ugg_wcnss_configure_iris(void)
+ 	uint32_t cfg0 = w_rd32(pmu, UGG_PMU_CFG_OFF);
+ 	/* 1. Indicate NV download capability (Linux wcnss_indicate_nv_download) */
+ 	w_wr32(pmu, UGG_PMU_SPARE_OUT_OFF, sp0 | UGG_SPARE_NVBIN_DLND);
+-	/* 2. Reset & configure WCN3620 Iris 19.2MHz XO (Linux wcnss_configure_iris) */
++	/* 2. Reset & autodetect Iris chip ID & XO (19.2 MHz vs 48 MHz, Xiaomi santoni wcnss_vreg.c) */
+ 	w_wr32(pmu, UGG_PMU_CFG_OFF, 0u);
+ 	uint32_t val = UGG_PMU_GC_BUS_MUX_SEL_TOP | UGG_PMU_IRIS_XO_EN;
+ 	w_wr32(pmu, UGG_PMU_CFG_OFF, val);
+-	val = (val & ~UGG_PMU_XO_MODE_MASK) | (UGG_PMU_XO_MODE_19P2 << 1);
+-	w_wr32(pmu, UGG_PMU_CFG_OFF, val);
+-	/* Pulse IRIS_RESET and wait for IRIS_RESET_STS == 0 */
++	/* First IRIS_RESET before reading Iris chip ID */
+ 	val |= UGG_PMU_IRIS_RESET;
+ 	w_wr32(pmu, UGG_PMU_CFG_OFF, val);
+ 	unsigned rst_polls = 0;
+@@ -883,6 +881,50 @@ ugg_wcnss_configure_iris(void)
+ 	}
+ 	val &= ~UGG_PMU_IRIS_RESET;
+ 	w_wr32(pmu, UGG_PMU_CFG_OFF, val);
++
++	/* Auto-detect Iris chip ID @ Pronto +0x1134 (PRONTO_IRIS_REG_CHIP_ID=0x04) */
++	uint32_t iris_reg = w_rd32(pmu, 0x1134u);
++	bool use_48mhz = false;
++	if (iris_reg != 0xbaadbaadu) {
++		iris_reg = (iris_reg & 0xffffu) | 0x04u;
++		w_wr32(pmu, 0x1134u, iris_reg);
++		for (unsigned attempt = 0; attempt < 5u; attempt++) {
++			val = w_rd32(pmu, UGG_PMU_CFG_OFF) | (1u << 9); /* IRIS_XO_READ */
++			w_wr32(pmu, UGG_PMU_CFG_OFF, val);
++			for (unsigned p = 0; p < 500u && (w_rd32(pmu, UGG_PMU_CFG_OFF) & (1u << 10)); p++) {
++				ugg_wcnss_sleep_ms(1);
++			}
++			iris_reg = w_rd32(pmu, 0x1134u);
++			uint32_t cid = (iris_reg >> 16) & 0xffffu;
++			if (cid == 0x0200u || cid == 0x0300u || cid == 0x0400u ||
++			    cid == 0x5111u || cid == 0x5112u || cid == 0x9101u || cid == 0x9110u) {
++				use_48mhz = ((iris_reg >> 30) == 0u);
++				break;
++			}
++			val &= ~(1u << 9);
++			w_wr32(pmu, UGG_PMU_CFG_OFF, val);
++			val |= UGG_PMU_IRIS_RESET;
++			w_wr32(pmu, UGG_PMU_CFG_OFF, val);
++			for (unsigned p = 0; p < 500u && (w_rd32(pmu, UGG_PMU_CFG_OFF) & UGG_PMU_IRIS_RESET_STS); p++) {
++				ugg_wcnss_sleep_ms(1);
++			}
++			val &= ~UGG_PMU_IRIS_RESET;
++			w_wr32(pmu, UGG_PMU_CFG_OFF, val);
++		}
++		val &= ~(1u << 9);
++	}
++	uint32_t xo_bits = use_48mhz ? (3u << 1) : (UGG_PMU_XO_MODE_19P2 << 1);
++	val = (val & ~UGG_PMU_XO_MODE_MASK) | xo_bits;
++	w_wr32(pmu, UGG_PMU_CFG_OFF, val);
++	/* Final IRIS_RESET before IRIS_XO_CFG */
++	val |= UGG_PMU_IRIS_RESET;
++	w_wr32(pmu, UGG_PMU_CFG_OFF, val);
++	while ((w_rd32(pmu, UGG_PMU_CFG_OFF) & UGG_PMU_IRIS_RESET_STS) && rst_polls < 1000u) {
++		ugg_wcnss_sleep_ms(1);
++		rst_polls++;
++	}
++	val &= ~UGG_PMU_IRIS_RESET;
++	w_wr32(pmu, UGG_PMU_CFG_OFF, val);
+ 	/* Pulse IRIS_XO_CFG and wait for IRIS_XO_CFG_STS == 0 */
+ 	val |= UGG_PMU_IRIS_XO_CFG;
+ 	w_wr32(pmu, UGG_PMU_CFG_OFF, val);
+@@ -896,7 +938,8 @@ ugg_wcnss_configure_iris(void)
+ 	ugg_wcnss_sleep_ms(20);
+ 	uint32_t sp1 = w_rd32(pmu, UGG_PMU_SPARE_OUT_OFF);
+ 	uint32_t cfg1 = w_rd32(pmu, UGG_PMU_CFG_OFF);
+-	printf("UGG WCNSS: Iris PMU cfg spare=0x%08x->0x%08x cfg=0x%08x->0x%08x (rst_p=%u xo_p=%u)\n",
++	printf("UGG WCNSS: Iris PMU cfg chip=0x%08x (id=0x%04x xo=%s) spare=0x%08x->0x%08x cfg=0x%08x->0x%08x (rst_p=%u xo_p=%u)\n",
++	    iris_reg, (iris_reg >> 16) & 0xffffu, use_48mhz ? "48MHz" : "19.2MHz",
+ 	    sp0, sp1, cfg0, cfg1, rst_polls, xo_polls);
+ 	santoni_log_flush_now();
+ }
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 index bb2a2bf..065ecbc 100644
 --- a/bsd/kern/bsd_init.c
@@ -579,7 +738,7 @@ index 17f82e6..1042d6b 100644
  mkdirat(proc_t p, struct mkdirat_args *uap, __unused int32_t *retval)
  {
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index cfa1596..162bade 100644
+index cfa1596..24fe526 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -171,6 +171,7 @@ public:
@@ -590,7 +749,15 @@ index cfa1596..162bade 100644
  	bool          fMdp5Rgb0;
  	bool          directPresent(const uint8_t *rec);
  	void          scanFrom(uint64_t pa, uint32_t stride);
-@@ -524,14 +525,27 @@ AppleCLCD::start(IOService *provider)
+@@ -189,6 +190,7 @@ public:
+ 	void          flipFrom(const uint8_t *src, uint32_t srcStride);
+ 	uint8_t      *backBuffer(void) { return (uint8_t *)fFlip[fFlipIdx ^ 1]->getBytesNoCopy(); }
+ 	void          flipBack(void);
++	void          flipBackPrecleaned(void);
+ 	IOBufferMemoryDescriptor *fCons;    /* console shadow frame (cached, contiguous) */
+ 	uint64_t      fConsPhys;
+ 	const uint8_t *fLastVA;       /* last directly scanned frame (panel window) */
+@@ -524,14 +526,27 @@ AppleCLCD::start(IOService *provider)
  		}
  		int mdp_flip = 1;
  		(void)PE_parse_boot_argn("ugg_mdp_flip", &mdp_flip, sizeof(mdp_flip));
@@ -623,7 +790,7 @@ index cfa1596..162bade 100644
  			    (smmu[0x00 / 4] & 1u) == 0u &&
  			    (fRowBytes & 0x3fu) == 0u) {
  				vm_size_t fsz = (vm_size_t)fRowBytes * fHeight;
-@@ -556,12 +570,15 @@ AppleCLCD::start(IOService *provider)
+@@ -556,12 +571,15 @@ AppleCLCD::start(IOService *provider)
  					fBootUnpack = rgb0[0x34 / 4];
  					fScanPhys = fBootSrc;
  					fScanStride = fBootStride;
@@ -642,7 +809,7 @@ index cfa1596..162bade 100644
  				}
  			} else {
  				IOLog("UGG MDP5: RGB0 flip skipped (smmu=%#x rgb0_addr=%#x)\n",
-@@ -645,7 +662,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -645,7 +663,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  			    fb->fLastVA ? fb->fLastVA :
  			    fb->fConsShown ?
  			    (const uint8_t *)fb->fCons->getBytesNoCopy() : (const uint8_t *)fb->fPixels;
@@ -652,7 +819,7 @@ index cfa1596..162bade 100644
  			IOLockUnlock(fb->fLock);
  			if (step <= SWEET_FB_FADE_STEPS) {
  				fb->fadeStep(src, srcStride, step);
-@@ -698,7 +716,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -698,7 +717,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  	if (rec != NULL) {
  		fb->present(rec);
  		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
@@ -661,7 +828,7 @@ index cfa1596..162bade 100644
  			/* santoni/ugg: present() already copied pixels (to 24-bpp
  			 * panel DRAM or the MDP5 back-flip buffer) before returning.
  			 * Release IOSurface holds immediately unless MDP is directly
-@@ -794,7 +812,7 @@ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride)
+@@ -794,7 +813,7 @@ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride)
  		fVig0[0x14 / 4] = (uint32_t)pa;
  		fVig0[0x24 / 4] = stride;
  		__asm__ volatile("dsb sy" ::: "memory");
@@ -670,13 +837,13 @@ index cfa1596..162bade 100644
  		__asm__ volatile("dsb sy" ::: "memory");
  		fScanPhys = pa;
  		fScanStride = stride;
-@@ -900,6 +918,56 @@ sweet_bgra_to_bgr24(uintptr_t panel, uint32_t panelStride, const uint8_t *src,
+@@ -900,6 +919,81 @@ sweet_bgra_to_bgr24(uintptr_t panel, uint32_t panelStride, const uint8_t *src,
  	}
  }
  
 +static void
 +sweet_bgra_to_bgra_scaled(uint8_t *dst, uint32_t dstStride, uint32_t dstW, uint32_t dstH,
-+    const uint8_t *src, uint32_t srcStride, uint32_t srcW, uint32_t srcH)
++    const uint8_t *src, uint32_t srcStride, uint32_t srcW, uint32_t srcH, bool cleanCache)
 +{
 +	if (dstW == 0 || dstH == 0 || srcW == 0 || srcH == 0) {
 +		return;
@@ -702,15 +869,37 @@ index cfa1596..162bade 100644
 +		if (sy >= srcH) sy = srcH - 1u;
 +		const uint32_t *in = (const uint32_t *)(src + (uint64_t)sy * srcStride);
 +		uint32_t *out = (uint32_t *)(dst + (uint64_t)y * dstStride);
-+		if (use_lut) {
++		if (use_lut && (((uintptr_t)out & 63u) == 0)) {
 +			uint32_t x = 0;
-+			for (; x + 4u <= dstW; x += 4u) {
-+				out[x]     = in[sx_lut32[x]];
-+				out[x + 1] = in[sx_lut32[x + 1]];
-+				out[x + 2] = in[sx_lut32[x + 2]];
-+				out[x + 3] = in[sx_lut32[x + 3]];
++			for (; x + 16u <= dstW; x += 16u) {
++				if (x + 48u < dstW) {
++					__builtin_prefetch(&in[sx_lut32[x + 48u]], 0, 0);
++				}
++				uint64_t p0 = (uint64_t)in[sx_lut32[x + 0u]]  | ((uint64_t)in[sx_lut32[x + 1u]]  << 32);
++				uint64_t p1 = (uint64_t)in[sx_lut32[x + 2u]]  | ((uint64_t)in[sx_lut32[x + 3u]]  << 32);
++				uint64_t p2 = (uint64_t)in[sx_lut32[x + 4u]]  | ((uint64_t)in[sx_lut32[x + 5u]]  << 32);
++				uint64_t p3 = (uint64_t)in[sx_lut32[x + 6u]]  | ((uint64_t)in[sx_lut32[x + 7u]]  << 32);
++				uint64_t p4 = (uint64_t)in[sx_lut32[x + 8u]]  | ((uint64_t)in[sx_lut32[x + 9u]]  << 32);
++				uint64_t p5 = (uint64_t)in[sx_lut32[x + 10u]] | ((uint64_t)in[sx_lut32[x + 11u]] << 32);
++				uint64_t p6 = (uint64_t)in[sx_lut32[x + 12u]] | ((uint64_t)in[sx_lut32[x + 13u]] << 32);
++				uint64_t p7 = (uint64_t)in[sx_lut32[x + 14u]] | ((uint64_t)in[sx_lut32[x + 15u]] << 32);
++				uintptr_t dstp = (uintptr_t)&out[x];
++				__asm__ volatile(
++				    "stp %0, %1, [%8]\n\t"
++				    "stp %2, %3, [%8, #16]\n\t"
++				    "stp %4, %5, [%8, #32]\n\t"
++				    "stp %6, %7, [%8, #48]"
++				    :: "r"(p0), "r"(p1), "r"(p2), "r"(p3), "r"(p4), "r"(p5), "r"(p6), "r"(p7), "r"(dstp)
++				    : "memory");
++				if (cleanCache) {
++					__asm__ volatile("dc cvac, %0" :: "r"(dstp) : "memory");
++				}
 +			}
 +			for (; x < dstW; x++) {
++				out[x] = in[sx_lut32[x]];
++			}
++		} else if (use_lut) {
++			for (uint32_t x = 0; x < dstW; x++) {
 +				out[x] = in[sx_lut32[x]];
 +			}
 +		} else {
@@ -722,12 +911,33 @@ index cfa1596..162bade 100644
 +			}
 +		}
 +	}
++	if (cleanCache) {
++		__asm__ volatile("dsb sy" ::: "memory");
++	}
 +}
 +
  static void
  sweet_bgra_to_bgr24_scaled(uintptr_t panel, uint32_t panelStride, uint32_t dstW, uint32_t dstH,
      const uint8_t *src, uint32_t srcStride, uint32_t srcW, uint32_t srcH)
-@@ -1269,7 +1337,7 @@ AppleCLCD::flipFrom(const uint8_t *src, uint32_t srcStride)
+@@ -1247,6 +1341,17 @@ AppleCLCD::flipBack(void)
+ 	fFlipIdx = idx;
+ }
+ 
++void
++AppleCLCD::flipBackPrecleaned(void)
++{
++	uint32_t idx = fFlipIdx ^ 1;
++	if (fVig0 == NULL || fCtl0 == NULL || fFlip[idx] == NULL) {
++		return;
++	}
++	scanFrom(fFlipPhys[idx], fRowBytes);
++	fFlipIdx = idx;
++}
++
+ void
+ AppleCLCD::flipFrom(const uint8_t *src, uint32_t srcStride)
+ {
+@@ -1269,7 +1374,7 @@ AppleCLCD::flipFrom(const uint8_t *src, uint32_t srcStride)
  bool
  AppleCLCD::directPresent(const uint8_t *rec)
  {
@@ -736,7 +946,7 @@ index cfa1596..162bade 100644
  		return false;
  	}
  	uint32_t mask = get32(rec, 0x104), layer = 32, n = 0;
-@@ -1477,7 +1545,7 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -1477,7 +1582,7 @@ AppleCLCD::present(const uint8_t *rec)
  	 * flip, like the direct path. Composing into the scanned, uncached boot
  	 * framebuffer showed every multi-layer frame (dims, apps) drawn top-down.
  	 */
@@ -745,7 +955,7 @@ index cfa1596..162bade 100644
  	if (fFlip[0] == NULL && fVig0 != NULL && fScanPhys != fBootSrc) {
  		scanFrom(fBootSrc, fBootStride);
  	}
-@@ -1493,9 +1561,9 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -1493,9 +1598,9 @@ AppleCLCD::present(const uint8_t *rec)
  		}
  	}
  
@@ -758,15 +968,21 @@ index cfa1596..162bade 100644
  		uint32_t nlayers = 0, single = 0;
  		for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
  			if ((mask & (1u << i)) && get32(rec, 0x54 + 4 * i) != 0) { single = i; nlayers++; }
-@@ -1523,13 +1591,18 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -1523,13 +1628,24 @@ AppleCLCD::present(const uint8_t *rec)
  						    fScalePanel ? "-scaled" : "", get32(rec, 0x50), sid, s->width, s->height, s->bytesPerRow);
  					}
  					uint64_t bt0 = mach_absolute_time();
 -					if (fScalePanel) {
 +					if (fFlip[0] != NULL && fMdp5Rgb0 && fScalePanel) {
-+						sweet_bgra_to_bgra_scaled(backBuffer(), fRowBytes, fWidth, fHeight,
-+						    (const uint8_t *)(src + s->offset), s->bytesPerRow, cw, ch);
-+						flipBack();
++						uint8_t *bb = backBuffer();
++						bool aligned = ((((uintptr_t)bb) & 63u) == 0) && ((fWidth & 15u) == 0) && ((fRowBytes & 63u) == 0);
++						sweet_bgra_to_bgra_scaled(bb, fRowBytes, fWidth, fHeight,
++						    (const uint8_t *)(src + s->offset), s->bytesPerRow, cw, ch, aligned);
++						if (aligned) {
++							flipBackPrecleaned();
++						} else {
++							flipBack();
++						}
 +					} else if (fScalePanel) {
  						sweet_bgra_to_bgr24_scaled(fPanelVA, fPanelStride, fWidth, fHeight,
  						    (const uint8_t *)(src + s->offset), s->bytesPerRow, cw, ch);
@@ -779,19 +995,30 @@ index cfa1596..162bade 100644
  					{
  						static uint64_t prof_blit_ns;
  						static uint32_t prof_blit_n, prof_blit_tot;
-@@ -1638,6 +1711,12 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -1638,7 +1754,22 @@ AppleCLCD::present(const uint8_t *rec)
  		s->release();
  	}
  	if (fFlip[0] != NULL) {
+-		flipBack();
 +#if defined(SANTONI)
 +		if (fMdp5Rgb0 && fScalePanel && fPixels != 0) {
-+			sweet_bgra_to_bgra_scaled(backBuffer(), fRowBytes, fWidth, fHeight,
-+			    (const uint8_t *)fPixels, fComposeStride, fComposeW, fComposeH);
-+		}
++			uint8_t *bb = backBuffer();
++			bool aligned = ((((uintptr_t)bb) & 63u) == 0) && ((fWidth & 15u) == 0) && ((fRowBytes & 63u) == 0);
++			sweet_bgra_to_bgra_scaled(bb, fRowBytes, fWidth, fHeight,
++			    (const uint8_t *)fPixels, fComposeStride, fComposeW, fComposeH, aligned);
++			if (aligned) {
++				flipBackPrecleaned();
++			} else {
++				flipBack();
++			}
++		} else
 +#endif
- 		flipBack();
++		{
++			flipBack();
++		}
  #if defined(SANTONI)
  		if (fMdp5Rgb0) {
+ 			static uint64_t prof_flip_ns;
 diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
 index 20015dd..4125428 100644
 --- a/osfmk/arm64/start.s
