@@ -246,7 +246,7 @@ diff --git a/bsd/dev/ugg_audio.c b/bsd/dev/ugg_audio.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_audio.c
-@@ -0,0 +1,2144 @@
+@@ -0,0 +1,2342 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940 + PM8937) Built-In Speaker &
 + * Headphone Audio Driver (Hexagon ADSP PAS + APR/Q6DSP + WCD Digital/Analog).
@@ -277,10 +277,13 @@ new file mode 100644
 +
 +#include <sys/param.h>
 +#include <sys/systm.h>
++#include <sys/conf.h>
 +#include <sys/errno.h>
 +#include <sys/fcntl.h>
++#include <sys/ioctl.h>
 +#include <sys/vnode.h>
 +#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
 +#include <kern/clock.h>
 +#include <kern/kalloc.h>
 +#include <kern/locks.h>
@@ -660,8 +663,28 @@ new file mode 100644
 +static int16_t aud_ring_buf[AUD_RING_FRAMES * 2u];
 +static volatile uint32_t aud_ring_wr;
 +static volatile uint32_t aud_ring_rd;
++static volatile bool aud_drain_req;
 +static volatile uint64_t aud_hw_frames;
 +static volatile uint32_t aud_write_done_cnt;
++
++/* /dev/uggaudio character device state */
++struct ugg_audio_info {
++	uint32_t sample_rate;
++	uint32_t channels;
++	uint32_t bits;
++	uint32_t ready;
++	uint64_t hw_frames;
++	int32_t  vol_db;
++};
++#define UGGAUD_IOC_SET_VOL  _IOW('U', 1, int32_t)
++#define UGGAUD_IOC_GET_INFO _IOR('U', 2, struct ugg_audio_info)
++#define UGGAUD_IOC_DRAIN    _IO('U', 3)
++
++static LCK_GRP_DECLARE(aud_cdev_lck_grp, "ugg_audio_cdev");
++static LCK_MTX_DECLARE(aud_write_mtx, &aud_cdev_lck_grp);
++static int aud_cdev_major = -1;
++static bool aud_cdev_open_logged;
++static bool aud_cdev_write_logged;
 +
 +/* ---- MMIO & sleep helpers ---- */
 +static void
@@ -1469,8 +1492,24 @@ new file mode 100644
 +{
 +	vm_offset_t p = ml_io_map(AUD_TLMM_PA + pin * 0x1000UL, 0x1000u);
 +	if (p) {
-+		a_wr32(p, 0x04u, high ? 1u : 0u);
++		/* MSM8937/8940 TLMM GPIO_IN_OUT (+0x04): bit 0 = IN (RO), bit 1 = OUT! */
++		uint32_t outv = high ? (1u << 1) : 0u;
++		a_wr32(p, 0x04u, outv);
 +		a_wr32(p, 0x00u, cfg);
++		a_wr32(p, 0x04u, outv);
++	}
++}
++
++static void
++aud_tlmm_read(uint32_t pin, uint32_t *cfg_out, uint32_t *io_out)
++{
++	vm_offset_t p = ml_io_map(AUD_TLMM_PA + pin * 0x1000UL, 0x1000u);
++	if (p) {
++		*cfg_out = a_rd32(p, 0x00u);
++		*io_out = a_rd32(p, 0x04u);
++	} else {
++		*cfg_out = 0;
++		*io_out = 0;
 +	}
 +}
 +
@@ -1851,6 +1890,7 @@ new file mode 100644
 +		printf("UGG AUDIO: failed mapping digital WCD @ 0x%x\n", AUD_WCD_DIG_PA);
 +		return false;
 +	}
++	a_upd32(aud_wcd_dig_va, 0x000u, 0x01u, 0x00u); /* CLK_RX_RESET_CTL: clear RX1 reset */
 +	a_upd32(aud_wcd_dig_va, 0x024u, 0x01u, 0x01u); /* CLK_MCLK_CTL: MCLK_EN */
 +	a_upd32(aud_wcd_dig_va, 0x028u, 0x03u, 0x03u); /* CLK_PDM_CTL: PDM_CLK_SEL_FB | PDM_EN */
 +	a_upd32(aud_wcd_dig_va, 0x0A4u, 0x01u, 0x01u); /* TOP_CTL: MCLK = 9.6 MHz */
@@ -1858,16 +1898,20 @@ new file mode 100644
 +	a_upd32(aud_wcd_dig_va, 0x00Cu, 0x37u, 0x33u); /* CLK_RX_I2S_CTL: 16-bit | RX_I2S_CLK | 48kHz */
 +	a_wr32(aud_wcd_dig_va, 0x180u, 0x03u);         /* CONN_RX1_B1_CTL: RX1 MIX1 INP1 = RX1 */
 +	a_upd32(aud_wcd_dig_va, 0x054u, 0x01u, 0x00u); /* RX1_B6_CTL: unmute */
-+	int8_t vdb = (int8_t)aud_vol_db;
++	int vdb = aud_vol_db;
++	bool init_mute = (vdb <= -84);
 +	if (vdb < -84) vdb = -84;
 +	if (vdb > 12) vdb = 12;
-+	a_wr32(aud_wcd_dig_va, 0x05Cu, (uint32_t)(uint8_t)vdb); /* RX1_VOL_CTL_B2_CTL */
++	a_upd32(aud_wcd_dig_va, 0x054u, 0x01u, init_mute ? 0x01u : 0x00u);
++	a_wr32(aud_wcd_dig_va, 0x05Cu, (uint32_t)(uint8_t)(int8_t)vdb); /* RX1_VOL_CTL_B2_CTL */
 +	a_upd32(aud_wcd_dig_va, 0x020u, 0x01u, 0x01u); /* CLK_RX_B1_CTL: RX1 INT enable */
 +	aud_sleep_ms(12);
-+	a_wr32(aud_wcd_dig_va, 0x05Cu, (uint32_t)(uint8_t)vdb); /* latch digital gain after POST_PMU */
-+	printf("UGG AUDIO: dig WCD @ 0x%x ready (MCLK=0x%x PDM=0x%x I2S=0x%x RX1=0x%x VOL=%d dB)\n",
-+	    AUD_WCD_DIG_PA, a_rd32(aud_wcd_dig_va, 0x024u), a_rd32(aud_wcd_dig_va, 0x028u),
-+	    a_rd32(aud_wcd_dig_va, 0x00Cu), a_rd32(aud_wcd_dig_va, 0x020u), (int)vdb);
++	a_wr32(aud_wcd_dig_va, 0x05Cu, (uint32_t)(uint8_t)(int8_t)vdb); /* latch digital gain after POST_PMU */
++	printf("UGG AUDIO: dig WCD @ 0x%x ready (RST=0x%x MCLK=0x%x PDM=0x%x I2S=0x%x RX1=0x%x B6=0x%x CONN=0x%x VOL=%d dB)\n",
++	    AUD_WCD_DIG_PA, a_rd32(aud_wcd_dig_va, 0x000u), a_rd32(aud_wcd_dig_va, 0x024u),
++	    a_rd32(aud_wcd_dig_va, 0x028u), a_rd32(aud_wcd_dig_va, 0x00Cu),
++	    a_rd32(aud_wcd_dig_va, 0x020u), a_rd32(aud_wcd_dig_va, 0x054u),
++	    a_rd32(aud_wcd_dig_va, 0x180u), vdb);
 +
 +	/* 4. Analog WCD codec on PM8937 SPMI SID 1 (0xf000..0xf1ff, msm8916-wcd-analog.c) */
 +	aud_spmi_apid_f0 = aud_spmi_find_apid(1u, 0xf0u);
@@ -1931,14 +1975,31 @@ new file mode 100644
 +
 +	/* 5. Enable External Speaker Amp (TLMM GPIO 1 = HIGH)! */
 +	aud_tlmm_set_out(1u, 1, (3u << 6) | (1u << 9) | 3u);
++	aud_sleep_ms(5);
 +
-+	uint8_t r_clk = 0, r_cnp = 0, r_dac = 0, r_ncp = 0;
++	uint8_t r_rst = 0, r_top = 0, r_ana = 0, r_clk = 0, r_mux = 0;
++	uint8_t r_bias = 0, r_ncp = 0, r_cnp = 0, r_tst = 0, r_dac = 0;
++	(void)aud_spmi_read8(0xf046u, &r_rst);
++	(void)aud_spmi_read8(0xf048u, &r_top);
++	(void)aud_spmi_read8(0xf049u, &r_ana);
 +	(void)aud_spmi_read8(0xf04Au, &r_clk);
-+	(void)aud_spmi_read8(0xf197u, &r_cnp);
-+	(void)aud_spmi_read8(0xf19Bu, &r_dac);
++	(void)aud_spmi_read8(0xf052u, &r_mux);
 +	(void)aud_spmi_read8(0xf180u, &r_ncp);
-+	printf("UGG AUDIO: analog WCD + Speaker Amp GPIO1 ON (digclk=0x%02x ncp=0x%02x dac=0x%02x cnp=0x%02x)\n",
-+	    r_clk, r_ncp, r_dac, r_cnp);
++	(void)aud_spmi_read8(0xf193u, &r_bias);
++	(void)aud_spmi_read8(0xf197u, &r_cnp);
++	(void)aud_spmi_read8(0xf19Au, &r_tst);
++	(void)aud_spmi_read8(0xf19Bu, &r_dac);
++	printf("UGG AUDIO: analog WCD ON (rst=0x%02x top=0x%02x ana=0x%02x dig=0x%02x mux=0x%02x bias=0x%02x ncp=0x%02x dac=0x%02x cnp=0x%02x tst=0x%02x)\n",
++	    r_rst, r_top, r_ana, r_clk, r_mux, r_bias, r_ncp, r_dac, r_cnp, r_tst);
++
++	uint32_t g1c, g1i, g16c, g16i, g25c, g25i, g69c, g69i, g73c, g73i;
++	aud_tlmm_read(1u,  &g1c,  &g1i);
++	aud_tlmm_read(16u, &g16c, &g16i);
++	aud_tlmm_read(25u, &g25c, &g25i);
++	aud_tlmm_read(69u, &g69c, &g69i);
++	aud_tlmm_read(73u, &g73c, &g73i);
++	printf("UGG AUDIO: TLMM GPIO1=(0x%x,io=0x%x) GPIO16=(0x%x,io=0x%x) GPIO25=(0x%x,io=0x%x) GPIO69=(0x%x,0x%x) GPIO73=(0x%x,0x%x)\n",
++	    g1c, g1i, g16c, g16i, g25c, g25i, g69c, g69i, g73c, g73i);
 +	return true;
 +}
 +
@@ -2175,6 +2236,10 @@ new file mode 100644
 +		/* Drain software PCM ring buffer (downmix stereo L+R -> mono on both ch for HPHL speaker) */
 +		uint32_t rd = __atomic_load_n(&aud_ring_rd, __ATOMIC_RELAXED);
 +		uint32_t wr = __atomic_load_n(&aud_ring_wr, __ATOMIC_ACQUIRE);
++		if (__atomic_exchange_n(&aud_drain_req, false, __ATOMIC_ACQ_REL)) {
++			rd = wr;
++			__atomic_store_n(&aud_ring_rd, rd, __ATOMIC_RELEASE);
++		}
 +		uint32_t avail = wr - rd;
 +		if (avail > AUD_RING_FRAMES) avail = AUD_RING_FRAMES;
 +		uint32_t take = (avail < AUD_PERIOD_FRAMES) ? avail : AUD_PERIOD_FRAMES;
@@ -2232,6 +2297,134 @@ new file mode 100644
 +	return aud_smd_send_pkt(&pkt, sizeof(pkt));
 +}
 +
++/* ---- /dev/uggaudio Character Device (CoreAudio UggAudio.driver sink) ---- */
++static void ugg_audio_publish_cdev(void);
++
++static int
++aud_cdev_open(dev_t dev, int flags __unused, int devtype __unused, struct proc *p __unused)
++{
++	if (minor(dev) != 0 || major(dev) != aud_cdev_major) {
++		return ENXIO;
++	}
++	if (!aud_cdev_open_logged) {
++		aud_cdev_open_logged = true;
++		printf("UGG AUDIO: /dev/uggaudio opened by userspace (ready=%u)\n",
++		    aud_ready ? 1u : 0u);
++	}
++	return 0;
++}
++
++static int
++aud_cdev_close(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p __unused)
++{
++	return 0;
++}
++
++static int
++aud_cdev_write(dev_t dev, struct uio *uio, int ioflag __unused)
++{
++	if (minor(dev) != 0 || major(dev) != aud_cdev_major) {
++		return ENXIO;
++	}
++	if (!aud_cdev_write_logged && uio_resid(uio) > 0) {
++		aud_cdev_write_logged = true;
++		printf("UGG AUDIO: /dev/uggaudio first PCM write (%lld B, ready=%u)\n",
++		    (long long)uio_resid(uio), aud_ready ? 1u : 0u);
++	}
++	int16_t tmp[512]; /* 256 stereo frames = 1024 B on stack */
++	while (uio_resid(uio) >= (user_ssize_t)AUD_BYTES_PER_FRAME) {
++		user_ssize_t rem = uio_resid(uio);
++		uint32_t chunk_bytes = (rem > (user_ssize_t)sizeof(tmp))
++		    ? (uint32_t)sizeof(tmp) : (uint32_t)rem;
++		chunk_bytes &= ~(AUD_BYTES_PER_FRAME - 1u);
++		if (chunk_bytes == 0) break;
++		int err = uiomove((caddr_t)tmp, (int)chunk_bytes, uio);
++		if (err != 0) {
++			return err;
++		}
++		if (__atomic_load_n(&aud_ready, __ATOMIC_ACQUIRE)) {
++			lck_mtx_lock(&aud_write_mtx);
++			(void)ugg_audio_write_pcm(tmp, chunk_bytes / AUD_BYTES_PER_FRAME);
++			lck_mtx_unlock(&aud_write_mtx);
++		}
++	}
++	/* Discard any trailing sub-frame bytes cleanly */
++	if (uio_resid(uio) > 0 && uio_resid(uio) < (user_ssize_t)AUD_BYTES_PER_FRAME) {
++		(void)uiomove((caddr_t)tmp, (int)uio_resid(uio), uio);
++	}
++	return 0;
++}
++
++static int
++aud_cdev_ioctl(dev_t dev, u_long cmd, caddr_t data, int fflag __unused, struct proc *p __unused)
++{
++	if (minor(dev) != 0 || major(dev) != aud_cdev_major) {
++		return ENXIO;
++	}
++	switch (cmd) {
++	case UGGAUD_IOC_SET_VOL: {
++		if (!data) return EINVAL;
++		int32_t db = *(const int32_t *)(const void *)data;
++		if (db < -128) db = -128;
++		if (db > 12) db = 12;
++		ugg_audio_set_volume((int8_t)db);
++		return 0;
++	}
++	case UGGAUD_IOC_GET_INFO: {
++		if (!data) return EINVAL;
++		struct ugg_audio_info info;
++		bzero(&info, sizeof(info));
++		info.sample_rate = AUD_SAMPLE_RATE;
++		info.channels = AUD_CHANNELS;
++		info.bits = 16u;
++		info.ready = __atomic_load_n(&aud_ready, __ATOMIC_ACQUIRE) ? 1u : 0u;
++		info.hw_frames = __atomic_load_n(&aud_hw_frames, __ATOMIC_ACQUIRE);
++		info.vol_db = aud_vol_db;
++		memcpy(data, &info, sizeof(info));
++		return 0;
++	}
++	case UGGAUD_IOC_DRAIN:
++		__atomic_store_n(&aud_drain_req, true, __ATOMIC_RELEASE);
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static const struct cdevsw aud_cdevsw = {
++	.d_open       = aud_cdev_open,
++	.d_close      = aud_cdev_close,
++	.d_read       = eno_rdwrt,
++	.d_write      = aud_cdev_write,
++	.d_ioctl      = aud_cdev_ioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = 0
++};
++
++static void
++ugg_audio_publish_cdev(void)
++{
++	if (aud_cdev_major >= 0) return;
++	int maj = cdevsw_add(-1, &aud_cdevsw);
++	if (maj < 0) {
++		printf("UGG AUDIO: cdevsw_add failed\n");
++		return;
++	}
++	aud_cdev_major = maj;
++	if (!devfs_make_node(makedev(maj, 0), DEVFS_CHAR, UID_ROOT, 0, 0666, "uggaudio")) {
++		printf("UGG AUDIO: devfs_make_node(/dev/uggaudio) failed\n");
++		return;
++	}
++	printf("UGG AUDIO: published /dev/uggaudio (major=%d, mode=0666)\n", maj);
++}
++
 +/* ---- Main audio worker thread ---- */
 +static void
 +ugg_audio_worker(void *arg __unused, wait_result_t wr __unused)
@@ -2243,6 +2436,8 @@ new file mode 100644
 +	for (unsigned sec = 0; sec < 45 && rootvnode == NULLVP; sec++) {
 +		aud_sleep_ms(1000);
 +	}
++	/* Publish /dev/uggaudio immediately so mediaserverd finds it on launch */
++	ugg_audio_publish_cdev();
 +	aud_sleep_ms(6000);
 +	printf("UGG AUDIO: starting ADSP + PM8937 WCD speaker bring-up (mode=%d tone=%d vol=%d dB)\n",
 +	    aud_mode, aud_tone_enable, aud_vol_db);
@@ -2356,11 +2551,14 @@ new file mode 100644
 +void
 +ugg_audio_set_volume(int8_t db)
 +{
-+	if (db < -84) db = -84;
-+	if (db > 12) db = 12;
-+	aud_vol_db = db;
++	bool mute = (db <= -84);
++	int8_t clamped = db;
++	if (clamped < -84) clamped = -84;
++	if (clamped > 12) clamped = 12;
++	aud_vol_db = mute ? -128 : (int)clamped;
 +	if (aud_wcd_dig_va != 0) {
-+		a_wr32(aud_wcd_dig_va, 0x05Cu, (uint32_t)(uint8_t)db);
++		a_upd32(aud_wcd_dig_va, 0x054u, 0x01u, mute ? 0x01u : 0x00u);
++		a_wr32(aud_wcd_dig_va, 0x05Cu, (uint32_t)(uint8_t)clamped);
 +	}
 +}
 +

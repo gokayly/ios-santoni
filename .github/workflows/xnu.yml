@@ -89,6 +89,25 @@ jobs:
           # Validate unified-diff integrity of every Santoni + UGG XNU patch.
           python3 tools/check_patch.py xnu/patches/*.patch
 
+      - name: Build UggAudio.driver CoreAudio HAL plug-in
+        if: hashFiles('tools/ugg-audio/UggAudio.c') != ''
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          CC_IOS=$(xcrun --sdk iphoneos --find clang)
+          BUNDLE=ugg-audio-driver/UggAudio.driver
+          rm -rf ugg-audio-driver
+          mkdir -p "$BUNDLE"
+          cp tools/ugg-audio/Info.plist "$BUNDLE/Info.plist"
+          "$CC_IOS" -target arm64-apple-ios16.0 -mcpu=cortex-a53 -isysroot "$SDK" \
+            -O2 -Wall -Wextra -Werror -fstack-protector-strong \
+            -bundle tools/ugg-audio/UggAudio.c -framework CoreFoundation \
+            -o "$BUNDLE/UggAudio"
+          codesign -f -s - "$BUNDLE"
+          codesign --verify --strict "$BUNDLE"
+          (cd ugg-audio-driver && shasum -a 256 UggAudio.driver/UggAudio UggAudio.driver/Info.plist > SHA256SUMS && cat SHA256SUMS)
+          file "$BUNDLE/UggAudio"
+
       - name: Fetch build script
         run: |
           git init -q dxb
@@ -247,6 +266,16 @@ jobs:
         with:
           name: xnu-boot-kernel
           path: boot-kernel/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload UggAudio.driver to GitHub
+        uses: actions/upload-artifact@v4
+        if: success() && hashFiles('ugg-audio-driver/UggAudio.driver/UggAudio') != ''
+        continue-on-error: true
+        with:
+          name: ugg-audio-driver
+          path: ugg-audio-driver/
           if-no-files-found: error
           retention-days: 7
 
