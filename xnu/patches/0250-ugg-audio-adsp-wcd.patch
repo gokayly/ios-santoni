@@ -246,7 +246,7 @@ diff --git a/bsd/dev/ugg_audio.c b/bsd/dev/ugg_audio.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_audio.c
-@@ -0,0 +1,2108 @@
+@@ -0,0 +1,2144 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940 + PM8937) Built-In Speaker &
 + * Headphone Audio Driver (Hexagon ADSP PAS + APR/Q6DSP + WCD Digital/Analog).
@@ -641,7 +641,7 @@ new file mode 100644
 +static bool aud_started;
 +static int aud_mode;
 +static int aud_tone_enable;
-+static int aud_vol_db = -6;
++static int aud_vol_db = 0;
 +static int aud_sleep_chan;
 +static volatile bool aud_ready;
 +
@@ -1285,6 +1285,8 @@ new file mode 100644
 +}
 +
 +/* ---- APR RPC helper ---- */
++static uint8_t aud_apr_rx[512];
++
 +static int
 +aud_apr_rpc(uint8_t svc_id, uint16_t src_port, uint16_t dest_port,
 +    uint32_t token, uint32_t opcode, const void *pl, uint32_t plen,
@@ -1311,22 +1313,36 @@ new file mode 100644
 +
 +	if (!aud_smd_send_pkt(tx, total)) return EIO;
 +
-+	uint8_t rx[256];
++	unsigned unexp = 0;
 +	for (unsigned ms = 0; ms < timeout_ms; ms += 2) {
-+		uint32_t r = aud_smd_try_recv_pkt(rx, sizeof(rx));
++		uint32_t r = aud_smd_try_recv_pkt(aud_apr_rx, sizeof(aud_apr_rx));
 +		if (r < sizeof(struct aud_apr_hdr)) {
 +			aud_sleep_ms(2);
 +			continue;
 +		}
 +		struct aud_apr_hdr rh;
-+		memcpy(&rh, rx, sizeof(rh));
-+		uint32_t rplen = r - (uint32_t)sizeof(rh);
++		memcpy(&rh, aud_apr_rx, sizeof(rh));
++		/*
++		 * Qualcomm ADSP APR replies often include an optional header
++		 * beyond the base 20-byte struct apr_hdr (Linux apr.c uses
++		 * APR_HDR_FIELD_SIZE_BYTES(hdr->hdr_field) to locate payload!).
++		 */
++		uint32_t hdr_size = ((uint32_t)(rh.hdr_field & 0x00F0u) >> 4) * 4u;
++		uint32_t got_bytes = (r < sizeof(aud_apr_rx)) ? r : (uint32_t)sizeof(aud_apr_rx);
++		if (hdr_size < sizeof(rh) || hdr_size > got_bytes) {
++			printf("UGG AUDIO: bad APR hdr_size=%u (hf=0x%04x r=%u op=0x%x)\n",
++			    hdr_size, rh.hdr_field, r, rh.opcode);
++			continue;
++		}
++		uint32_t rplen = got_bytes - hdr_size;
++		const uint8_t *pl_ptr = aud_apr_rx + hdr_size;
++
 +		if (rh.opcode == APR_RSP_ACCEPTED) {
 +			continue;
 +		}
 +		if (rh.opcode == APR_BASIC_RSP_RESULT && rplen >= sizeof(struct aud_apr_basic_rsp)) {
 +			struct aud_apr_basic_rsp br;
-+			memcpy(&br, rx + sizeof(rh), sizeof(br));
++			memcpy(&br, pl_ptr, sizeof(br));
 +			if (br.opcode == opcode) {
 +				if (status_out) *status_out = br.status;
 +				if (rsp_len_out) *rsp_len_out = 0;
@@ -1335,10 +1351,19 @@ new file mode 100644
 +		}
 +		if (alt_rsp_opcode != 0 && rh.opcode == alt_rsp_opcode) {
 +			uint32_t copy = (rplen < rsp_cap) ? rplen : rsp_cap;
-+			if (rsp_pl && copy > 0) memcpy(rsp_pl, rx + sizeof(rh), copy);
++			if (rsp_pl && copy > 0) memcpy(rsp_pl, pl_ptr, copy);
 +			if (rsp_len_out) *rsp_len_out = rplen;
 +			if (status_out) *status_out = 0;
++			if (svc_id == APR_SVC_ADSP_CORE) {
++				printf("UGG AUDIO: APR core rsp op=0x%x hf=0x%04x(hsz=%u) rplen=%u\n",
++				    rh.opcode, rh.hdr_field, hdr_size, rplen);
++			}
 +			return 0;
++		}
++		if (++unexp <= 4u) {
++			printf("UGG AUDIO: APR other rx svc=%u->%u hf=0x%04x(hsz=%u) op=0x%x rplen=%u w0=0x%x\n",
++			    rh.src_svc, rh.dest_svc, rh.hdr_field, hdr_size, rh.opcode, rplen,
++			    rplen >= 4u ? le32(pl_ptr) : 0u);
 +		}
 +	}
 +	printf("UGG AUDIO: APR timeout svc=%u op=0x%x\n", svc_id, opcode);
@@ -1656,7 +1681,7 @@ new file mode 100644
 +static bool
 +aud_q6afe_set_clocks(void)
 +{
-+	uint8_t rsp[128];
++	uint8_t rsp[256];
 +	uint32_t rlen = 0, st = 0;
 +
 +	/* 1. Wait for ADSP AVCS ready */
@@ -1687,9 +1712,19 @@ new file mode 100644
 +	    NULL, 0, AVCS_GET_VERSIONS_RSP, rsp, sizeof(rsp), &rlen, &st, 500) == 0 &&
 +	    rlen >= 8u) {
 +		aud_adsp_build_id = le32(rsp);
-+		aud_adsp_is_v26 = (aud_adsp_build_id == AVCS_Q6_ID_2_6);
-+		printf("UGG AUDIO: Q6CORE build_id=0x%08x svcs=%u (v26=%u)\n",
-+		    aud_adsp_build_id, le32(rsp + 4), aud_adsp_is_v26 ? 1u : 0u);
++		uint32_t nsvc = le32(rsp + 4);
++		uint32_t core_ver = 0;
++		for (uint32_t i = 0; i < nsvc && 8u + (i + 1u) * 8u <= rlen; i++) {
++			uint32_t sid = le32(rsp + 8u + i * 8u);
++			uint32_t ver = le32(rsp + 12u + i * 8u);
++			if (sid == APR_SVC_ADSP_CORE) {
++				core_ver = ver;
++				break;
++			}
++		}
++		aud_adsp_is_v26 = (core_ver == AVCS_Q6_ID_2_6);
++		printf("UGG AUDIO: Q6CORE build_id=0x%08x svcs=%u core_ver=0x%08x (v26=%u)\n",
++		    aud_adsp_build_id, nsvc, core_ver, aud_adsp_is_v26 ? 1u : 0u);
 +	}
 +
 +	/* 3. Enable Digital Codec Core MCLK = 9.6 MHz */
@@ -2126,6 +2161,7 @@ new file mode 100644
 +				}
 +				aud_chime_pos++;
 +			}
++			s *= 2; /* -6 dBFS peak (clear & loud without clipping) */
 +			dst[2u * i + 0u] = (int16_t)s;
 +			dst[2u * i + 1u] = (int16_t)s;
 +		}
@@ -2344,7 +2380,7 @@ new file mode 100644
 +	if (mode <= 0) return;
 +	aud_mode = mode;
 +	(void)PE_parse_boot_argn("uggaudio_tone", &aud_tone_enable, sizeof(aud_tone_enable));
-+	int v = -6;
++	int v = 0;
 +	if (PE_parse_boot_argn("uggaudio_vol", &v, sizeof(v))) {
 +		aud_vol_db = v;
 +	}
