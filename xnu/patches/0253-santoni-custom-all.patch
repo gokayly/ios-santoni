@@ -1,0 +1,841 @@
+From: Santoni Custom <santoni@local>
+Subject: [PATCH 0253] santoni: lower-bank 1.5GB GPU/start.s, scaled 32bpp MDP5 flip, Redmi 4X HPHR+AW87319 audio, cache rootfs installer
+
+Board adaptation for Xiaomi Redmi 4X (santoni, 3GB RAM, MSM8940, PM8937, AW87319):
+1. bsd/dev/santoni_gpu_core.h: SGPU_DMA_MIN = 0x20000000ull for 1472 MiB lower DRAM bank.
+2. osfmk/arm64/start.s: zero all 8 bootstrap pagetable pages and map clean L1[2] L2 splash
+   (0x90000000..0x90400000) when PHYS_BASE < 0x80000000 (zero speculative XPU faults).
+3. iokit/Kernel/arm/SweetFramebuffer.cpp: enable 32-bpp BGRX8888 MDP5 hardware page flip
+   even when fScalePanel == true (828x1792 -> 720x1280) with RGB0/VIG0/DMA0 auto-detect,
+   fast 32-bit LUT scaler, directPresent guard for scaled mode, and instant IOSurface release.
+4. bsd/dev/ugg_audio.c: enable Redmi 4X speaker path (Digital RX2 + Analog HPHR DAC/PA +
+   TLMM GPIO 129 LOW + GPIO 124 reset + AW87319 Class-K PA over bit-bang I2C2 GPIO 6/7 @ 0x58).
+5. bsd/dev/ugg_audio.c + bsd/vfs/vfs_syscalls.c + bsd/kern/bsd_init.c: one-shot native
+   Apple HFSX rootfs installer reading SNTIINST bundle from unused GPT "cache" partition
+   before launchd starts.
+---
+diff --git a/bsd/dev/santoni_gpu_core.h b/bsd/dev/santoni_gpu_core.h
+index 161e7e3..2859875 100644
+--- a/bsd/dev/santoni_gpu_core.h
++++ b/bsd/dev/santoni_gpu_core.h
+@@ -13,7 +13,7 @@
+ #define SGPU_FW_HEADER 32u
+ #define SGPU_CHIPID 0x05000500u
+ #define SGPU_GMEM_BYTES 139264u
+-#define SGPU_DMA_MIN 0x98000000ull
++#define SGPU_DMA_MIN 0x20000000ull
+ #define SGPU_DMA_END 0x100000000ull
+ #define SGPU_VA_BASE 0x01000000u
+ #define SGPU_PM4_VA (SGPU_VA_BASE + 0x00000u)
+diff --git a/bsd/dev/ugg_audio.c b/bsd/dev/ugg_audio.c
+index 1d10c86..ba4aa6e 100644
+--- a/bsd/dev/ugg_audio.c
++++ b/bsd/dev/ugg_audio.c
+@@ -1609,6 +1609,198 @@ aud_q6afe_set_clocks(void)
+ 	return true;
+ }
+ 
++/* ---- Santoni (Redmi 4X) AW87319 Class-K I2C Speaker PA on BLSP1_I2C2 (GPIO 6=SDA, 7=SCL, addr 0x58, RST=GPIO 124) ---- */
++static inline void
++aud_i2c_in_hi(vm_offset_t pin_va)
++{
++	a_wr32(pin_va, 0x00u, 0x03u); /* GPIO func 0, input, pull-up */
++}
++
++static inline void
++aud_i2c_out_lo(vm_offset_t pin_va)
++{
++	a_wr32(pin_va, 0x04u, 0u);
++	a_wr32(pin_va, 0x00u, (1u << 9) | (3u << 6)); /* GPIO func 0, OE=1, 8mA */
++	a_wr32(pin_va, 0x04u, 0u);
++}
++
++static inline int
++aud_i2c_get(vm_offset_t pin_va)
++{
++	return (int)(a_rd32(pin_va, 0x04u) & 1u);
++}
++
++static void
++aud_i2c_scl_hi(vm_offset_t scl_va)
++{
++	aud_i2c_in_hi(scl_va);
++	for (int i = 0; i < 40; i++) {
++		if (aud_i2c_get(scl_va)) {
++			return;
++		}
++		delay(1);
++	}
++}
++
++static void
++aud_i2c_start(vm_offset_t sda_va, vm_offset_t scl_va)
++{
++	aud_i2c_in_hi(sda_va);
++	aud_i2c_scl_hi(scl_va);
++	delay(20);
++	aud_i2c_out_lo(sda_va);
++	delay(5);
++	aud_i2c_out_lo(scl_va);
++	delay(5);
++}
++
++static void
++aud_i2c_stop(vm_offset_t sda_va, vm_offset_t scl_va)
++{
++	aud_i2c_out_lo(sda_va);
++	delay(5);
++	aud_i2c_scl_hi(scl_va);
++	delay(5);
++	aud_i2c_in_hi(sda_va);
++	delay(10);
++}
++
++static bool
++aud_i2c_tx(vm_offset_t sda_va, vm_offset_t scl_va, uint8_t b)
++{
++	for (int i = 7; i >= 0; i--) {
++		if ((b >> i) & 1u) {
++			aud_i2c_in_hi(sda_va);
++		} else {
++			aud_i2c_out_lo(sda_va);
++		}
++		delay(15);
++		aud_i2c_scl_hi(scl_va);
++		delay(15);
++		aud_i2c_out_lo(scl_va);
++		delay(15);
++	}
++	aud_i2c_in_hi(sda_va);
++	delay(15);
++	aud_i2c_scl_hi(scl_va);
++	delay(15);
++	bool ack = (aud_i2c_get(sda_va) == 0);
++	aud_i2c_out_lo(scl_va);
++	delay(15);
++	return ack;
++}
++
++static uint8_t
++aud_i2c_rx(vm_offset_t sda_va, vm_offset_t scl_va, bool ack)
++{
++	uint8_t b = 0;
++	aud_i2c_in_hi(sda_va);
++	for (int i = 7; i >= 0; i--) {
++		delay(15);
++		aud_i2c_scl_hi(scl_va);
++		delay(15);
++		if (aud_i2c_get(sda_va)) {
++			b |= (uint8_t)(1u << i);
++		}
++		aud_i2c_out_lo(scl_va);
++	}
++	if (ack) {
++		aud_i2c_out_lo(sda_va);
++	} else {
++		aud_i2c_in_hi(sda_va);
++	}
++	delay(15);
++	aud_i2c_scl_hi(scl_va);
++	delay(15);
++	aud_i2c_out_lo(scl_va);
++	delay(15);
++	aud_i2c_in_hi(sda_va);
++	return b;
++}
++
++static bool
++aud_aw87319_wr(vm_offset_t sda_va, vm_offset_t scl_va, uint8_t reg, uint8_t val)
++{
++	aud_i2c_start(sda_va, scl_va);
++	bool ok = aud_i2c_tx(sda_va, scl_va, (uint8_t)(0x58u << 1)) &&
++	    aud_i2c_tx(sda_va, scl_va, reg) &&
++	    aud_i2c_tx(sda_va, scl_va, val);
++	aud_i2c_stop(sda_va, scl_va);
++	return ok;
++}
++
++static bool
++aud_aw87319_rd(vm_offset_t sda_va, vm_offset_t scl_va, uint8_t reg, uint8_t *out)
++{
++	aud_i2c_start(sda_va, scl_va);
++	bool ok = aud_i2c_tx(sda_va, scl_va, (uint8_t)(0x58u << 1)) &&
++	    aud_i2c_tx(sda_va, scl_va, reg);
++	if (ok) {
++		aud_i2c_start(sda_va, scl_va);
++		ok = aud_i2c_tx(sda_va, scl_va, (uint8_t)((0x58u << 1) | 1u));
++		if (ok && out != NULL) {
++			*out = aud_i2c_rx(sda_va, scl_va, false);
++		}
++	}
++	aud_i2c_stop(sda_va, scl_va);
++	return ok;
++}
++
++static void
++aud_santoni_aw87319_speaker_on(void)
++{
++	/* Reset pulse on TLMM GPIO 124 (qcom,ext_pa_spk_aw87319_rst) */
++	aud_tlmm_set_out(124u, 0, (3u << 6) | (1u << 9));
++	aud_sleep_ms(2);
++	aud_tlmm_set_out(124u, 1, (3u << 6) | (1u << 9) | 3u);
++	aud_sleep_ms(12);
++
++	vm_offset_t sda_va = ml_io_map(AUD_TLMM_PA + 6u * 0x1000UL, 0x1000u);
++	vm_offset_t scl_va = ml_io_map(AUD_TLMM_PA + 7u * 0x1000UL, 0x1000u);
++	if (sda_va == 0 || scl_va == 0) {
++		printf("UGG AUDIO: AW87319 TLMM map failed\n");
++		return;
++	}
++	/* Release I2C2 bus cleanly (up to 9 clocks if stuck) */
++	aud_i2c_in_hi(sda_va);
++	for (int c = 0; c < 9 && !aud_i2c_get(sda_va); c++) {
++		aud_i2c_out_lo(scl_va);
++		delay(15);
++		aud_i2c_scl_hi(scl_va);
++		delay(15);
++	}
++	aud_i2c_stop(sda_va, scl_va);
++
++	uint8_t chipid = 0;
++	bool id_ok = aud_aw87319_rd(sda_va, scl_va, 0x00u, &chipid);
++	/* Official Xiaomi santoni AW87319_Audio_Speaker() Class-K sequence */
++	static const struct { uint8_t reg, val; } seq[] = {
++		{ 0x64u, 0x2Cu },
++		{ 0x02u, 0x28u },
++		{ 0x03u, 0x05u },
++		{ 0x04u, 0x04u },
++		{ 0x05u, 0x0Du },
++		{ 0x06u, 0x03u },
++		{ 0x07u, 0x52u },
++		{ 0x08u, 0x28u },
++		{ 0x09u, 0x02u },
++		{ 0x01u, 0x03u },
++		{ 0x01u, 0x07u },
++	};
++	uint32_t ok_cnt = 0;
++	for (unsigned i = 0; i < (unsigned)(sizeof(seq) / sizeof(seq[0])); i++) {
++		if (aud_aw87319_wr(sda_va, scl_va, seq[i].reg, seq[i].val)) {
++			ok_cnt++;
++		}
++	}
++	uint8_t r01 = 0;
++	(void)aud_aw87319_rd(sda_va, scl_va, 0x01u, &r01);
++	aud_i2c_in_hi(sda_va);
++	aud_i2c_in_hi(scl_va);
++	printf("UGG AUDIO: SANTONI AW87319@0x58 id=0x%02x (ack=%u) wr=%u/%u reg01=0x%02x\n",
++	    chipid, id_ok ? 1u : 0u, ok_cnt, (unsigned)(sizeof(seq) / sizeof(seq[0])), r01);
++}
++
+ /* ---- Configure TLMM, LPASS IOMUX, Digital WCD (0xc0f0000), Analog WCD (PM8937 SPMI) ---- */
+ static bool
+ aud_hw_codec_init(void)
+@@ -1620,9 +1812,9 @@ aud_hw_codec_init(void)
+ 	aud_tlmm_set_func(72u, (2u << 2) | (3u << 6));
+ 	aud_tlmm_set_func(73u, (1u << 2) | (3u << 6)); /* 0xc4: func 1, 8mA */
+ 	aud_tlmm_set_func(74u, (1u << 2) | (3u << 6));
+-	aud_tlmm_set_out(16u, 1, (3u << 6) | (1u << 9));       /* headphones-input-enable HIGH */
+-	aud_tlmm_set_out(25u, 0, (3u << 6) | (1u << 9));       /* headphones_switch LOW */
+-	aud_tlmm_set_out(1u,  0, (3u << 6) | (1u << 9));       /* speaker_amp LOW until PA ready */
++	/* santoni (Redmi 4X): ext-spk-amp-gpio=124 (LOW until PA ready), headset-gpio=129 (LOW=speaker) */
++	aud_tlmm_set_out(129u, 0, (3u << 6) | (1u << 9));
++	aud_tlmm_set_out(124u, 0, (3u << 6) | (1u << 9));
+ 
+ 	/* 2. LPASS spkr_iomux @ 0x0c051004 |= SPKR_CTL_PRI_WS_SLAVE_SEL_11 (bits 17:16) */
+ 	vm_offset_t iomux = ml_io_map(AUD_IOMUX_PA, 0x1000u);
+@@ -1641,23 +1833,28 @@ aud_hw_codec_init(void)
+ 		printf("UGG AUDIO: failed mapping digital WCD @ 0x%x\n", AUD_WCD_DIG_PA);
+ 		return false;
+ 	}
+-	a_upd32(aud_wcd_dig_va, 0x000u, 0x01u, 0x00u); /* CLK_RX_RESET_CTL: clear RX1 reset */
++	a_upd32(aud_wcd_dig_va, 0x000u, 0x03u, 0x00u); /* CLK_RX_RESET_CTL: clear RX1+RX2 reset */
+ 	a_upd32(aud_wcd_dig_va, 0x024u, 0x01u, 0x01u); /* CLK_MCLK_CTL: MCLK_EN */
+ 	a_upd32(aud_wcd_dig_va, 0x028u, 0x03u, 0x03u); /* CLK_PDM_CTL: PDM_CLK_SEL_FB | PDM_EN */
+ 	a_upd32(aud_wcd_dig_va, 0x0A4u, 0x01u, 0x01u); /* TOP_CTL: MCLK = 9.6 MHz */
+ 	a_upd32(aud_wcd_dig_va, 0x01Cu, 0x04u, 0x04u); /* CLK_OTHR_CTL: CDC_CONN */
+ 	a_upd32(aud_wcd_dig_va, 0x00Cu, 0x37u, 0x33u); /* CLK_RX_I2S_CTL: 16-bit | RX_I2S_CLK | 48kHz */
+ 	a_wr32(aud_wcd_dig_va, 0x180u, 0x03u);         /* CONN_RX1_B1_CTL: RX1 MIX1 INP1 = RX1 */
++	a_wr32(aud_wcd_dig_va, 0x18Cu, 0x04u);         /* CONN_RX2_B1_CTL: RX2 MIX1 INP1 = RX2 (santoni HPHR speaker) */
+ 	a_upd32(aud_wcd_dig_va, 0x054u, 0x01u, 0x00u); /* RX1_B6_CTL: unmute */
++	a_upd32(aud_wcd_dig_va, 0x074u, 0x01u, 0x00u); /* RX2_B6_CTL: unmute */
+ 	int vdb = aud_vol_db;
+ 	bool init_mute = (vdb <= -84);
+ 	if (vdb < -84) vdb = -84;
+ 	if (vdb > 12) vdb = 12;
+ 	a_upd32(aud_wcd_dig_va, 0x054u, 0x01u, init_mute ? 0x01u : 0x00u);
++	a_upd32(aud_wcd_dig_va, 0x074u, 0x01u, init_mute ? 0x01u : 0x00u);
+ 	a_wr32(aud_wcd_dig_va, 0x05Cu, (uint32_t)(uint8_t)(int8_t)vdb); /* RX1_VOL_CTL_B2_CTL */
+-	a_upd32(aud_wcd_dig_va, 0x020u, 0x01u, 0x01u); /* CLK_RX_B1_CTL: RX1 INT enable */
++	a_wr32(aud_wcd_dig_va, 0x07Cu, (uint32_t)(uint8_t)(int8_t)vdb); /* RX2_VOL_CTL_B2_CTL */
++	a_upd32(aud_wcd_dig_va, 0x020u, 0x03u, 0x03u); /* CLK_RX_B1_CTL: RX1+RX2 INT enable */
+ 	aud_sleep_ms(12);
+ 	a_wr32(aud_wcd_dig_va, 0x05Cu, (uint32_t)(uint8_t)(int8_t)vdb); /* latch digital gain after POST_PMU */
++	a_wr32(aud_wcd_dig_va, 0x07Cu, (uint32_t)(uint8_t)(int8_t)vdb);
+ 	printf("UGG AUDIO: dig WCD @ 0x%x ready (RST=0x%x MCLK=0x%x PDM=0x%x I2S=0x%x RX1=0x%x B6=0x%x CONN=0x%x VOL=%d dB)\n",
+ 	    AUD_WCD_DIG_PA, a_rd32(aud_wcd_dig_va, 0x000u), a_rd32(aud_wcd_dig_va, 0x024u),
+ 	    a_rd32(aud_wcd_dig_va, 0x028u), a_rd32(aud_wcd_dig_va, 0x00Cu),
+@@ -1706,27 +1903,28 @@ aud_hw_codec_init(void)
+ 		}
+ 	}
+ 
+-	/* Remove digital SW reset, enable clocks & PDM RX1 -> HPHL DAC -> HPHL PA */
++	/* Remove digital SW reset, enable clocks & PDM RX1/RX2 -> HPHL+HPHR DAC/PA (santoni speaker on HPHR!) */
+ 	(void)aud_spmi_upd8(0xf046u, 0x80u, 0x80u); /* CDC_D_CDC_RST_CTL: remove reset */
+ 	(void)aud_spmi_upd8(0xf048u, 0x0Cu, 0x0Cu); /* TOP_CLK_CTL: A_MCLK | A_MCLK2 */
+-	(void)aud_spmi_upd8(0xf04Au, 0xC1u, 0xC1u); /* DIG_CLK_CTL: RXD_PDM | NCP | RXD1 */
+-	(void)aud_spmi_upd8(0xf049u, 0x02u, 0x02u); /* ANA_CLK_CTL: EAR_HPHL_CLK */
++	(void)aud_spmi_upd8(0xf04Au, 0xC3u, 0xC3u); /* DIG_CLK_CTL: RXD_PDM | NCP | RXD1 | RXD2 */
++	(void)aud_spmi_upd8(0xf049u, 0x03u, 0x03u); /* ANA_CLK_CTL: EAR_HPHL_CLK | EAR_HPHR_CLK */
+ 	(void)aud_spmi_upd8(0xf052u, 0x01u, 0x01u); /* CONN_HPHR_DAC_CTL: RDAC2 MUX = RX2 */
+ 
+ 	(void)aud_spmi_upd8(0xf193u, 0x81u, 0x81u); /* RX_COM_BIAS_DAC: RX_BIAS | DAC_REF */
+ 	(void)aud_spmi_upd8(0xf180u, 0x01u, 0x01u); /* NCP_EN: charge pump ON */
+-	(void)aud_spmi_upd8(0xf19Bu, 0x0Au, 0x08u); /* RX_HPH_L_PA_DAC_CTL: DAC ON, DATA_RESET=0 */
++	(void)aud_spmi_upd8(0xf19Bu, 0x0Au, 0x08u); /* RX_HPH_L_PA_DAC_CTL: HPHL DAC ON */
++	(void)aud_spmi_upd8(0xf19Du, 0x0Au, 0x08u); /* RX_HPH_R_PA_DAC_CTL: HPHR DAC ON */
+ 	if (pmic_rev == 0 && cdc_ver >= 3) {
+ 		(void)aud_spmi_upd8(0xf196u, 0xF0u, 0x20u); /* RX_HPH_BIAS_CNP */
+ 	}
+-	(void)aud_spmi_upd8(0xf197u, 0x20u, 0x20u); /* RX_HPH_CNP_EN: HPHL PA ON */
++	(void)aud_spmi_upd8(0xf197u, 0x30u, 0x30u); /* RX_HPH_CNP_EN: HPHL+HPHR PA ON */
+ 	aud_sleep_ms(10);
+ 	(void)aud_spmi_upd8(0xf19Au, 0x04u, 0x04u); /* RX_HPH_L_TEST: unmute / POST_PMU */
++	(void)aud_spmi_upd8(0xf19Cu, 0x04u, 0x04u); /* RX_HPH_R_TEST: unmute / POST_PMU */
+ 	aud_sleep_ms(5);
+ 
+-	/* 5. Enable External Speaker Amp (TLMM GPIO 1 = HIGH)! */
+-	aud_tlmm_set_out(1u, 1, (3u << 6) | (1u << 9) | 3u);
+-	aud_sleep_ms(5);
++	/* 5. Enable santoni (Redmi 4X) External Speaker PA: GPIO 124 + AW87319@0x58 I2C2! */
++	aud_santoni_aw87319_speaker_on();
+ 
+ 	uint8_t r_rst = 0, r_top = 0, r_ana = 0, r_clk = 0, r_mux = 0;
+ 	uint8_t r_bias = 0, r_ncp = 0, r_cnp = 0, r_tst = 0, r_dac = 0;
+@@ -1743,14 +1941,13 @@ aud_hw_codec_init(void)
+ 	printf("UGG AUDIO: analog WCD ON (rst=0x%02x top=0x%02x ana=0x%02x dig=0x%02x mux=0x%02x bias=0x%02x ncp=0x%02x dac=0x%02x cnp=0x%02x tst=0x%02x)\n",
+ 	    r_rst, r_top, r_ana, r_clk, r_mux, r_bias, r_ncp, r_dac, r_cnp, r_tst);
+ 
+-	uint32_t g1c, g1i, g16c, g16i, g25c, g25i, g69c, g69i, g73c, g73i;
+-	aud_tlmm_read(1u,  &g1c,  &g1i);
+-	aud_tlmm_read(16u, &g16c, &g16i);
+-	aud_tlmm_read(25u, &g25c, &g25i);
+-	aud_tlmm_read(69u, &g69c, &g69i);
+-	aud_tlmm_read(73u, &g73c, &g73i);
+-	printf("UGG AUDIO: TLMM GPIO1=(0x%x,io=0x%x) GPIO16=(0x%x,io=0x%x) GPIO25=(0x%x,io=0x%x) GPIO69=(0x%x,0x%x) GPIO73=(0x%x,0x%x)\n",
+-	    g1c, g1i, g16c, g16i, g25c, g25i, g69c, g69i, g73c, g73i);
++	uint32_t g124c, g124i, g129c, g129i, g69c, g69i, g73c, g73i;
++	aud_tlmm_read(124u, &g124c, &g124i);
++	aud_tlmm_read(129u, &g129c, &g129i);
++	aud_tlmm_read(69u,  &g69c,  &g69i);
++	aud_tlmm_read(73u,  &g73c,  &g73i);
++	printf("UGG AUDIO: SANTONI TLMM GPIO124=(0x%x,io=0x%x) GPIO129=(0x%x,io=0x%x) GPIO69=(0x%x,0x%x) GPIO73=(0x%x,0x%x)\n",
++	    g124c, g124i, g129c, g129i, g69c, g69i, g73c, g73i);
+ 	return true;
+ }
+ 
+@@ -2309,7 +2506,9 @@ ugg_audio_set_volume(int8_t db)
+ 	aud_vol_db = mute ? -128 : (int)clamped;
+ 	if (aud_wcd_dig_va != 0) {
+ 		a_upd32(aud_wcd_dig_va, 0x054u, 0x01u, mute ? 0x01u : 0x00u);
++		a_upd32(aud_wcd_dig_va, 0x074u, 0x01u, mute ? 0x01u : 0x00u);
+ 		a_wr32(aud_wcd_dig_va, 0x05Cu, (uint32_t)(uint8_t)clamped);
++		a_wr32(aud_wcd_dig_va, 0x07Cu, (uint32_t)(uint8_t)clamped);
+ 	}
+ }
+ 
+@@ -2339,4 +2538,181 @@ ugg_audio_start(void)
+ 	}
+ }
+ 
++
++/* ---- One-shot native Apple HFSX rootfs installer from eMMC "cache" partition ---- */
++extern int santoni_kern_mkdir(const char *path, int mode);
++extern int santoni_kern_rename(const char *from, const char *to);
++void santoni_stage_install(void);
++
++struct santoni_stage_hdr {
++	char     magic[8];     /* "SNTIINST" */
++	uint32_t version;      /* 60 */
++	uint32_t count;        /* <= 64 */
++	uint32_t reserved[2];
++};
++
++struct santoni_stage_ent {
++	char     magic[4];     /* "FILE" */
++	uint32_t mode;
++	uint32_t size;
++	uint32_t flags;        /* 0=file, 1=mkdir, 2=rename */
++	char     path[240];
++	char     path2[240];
++};
++
++void
++santoni_stage_install(void)
++{
++	if (rootvnode == NULLVP) {
++		return;
++	}
++	vfs_context_t ctx = vfs_context_create(NULL);
++	if (ctx == NULL) {
++		return;
++	}
++	static const char *marker = "/usr/local/lib/santoni-v60.done";
++	vnode_t mvp = NULLVP;
++	if (vnode_open(marker, FREAD, 0, 0, &mvp, ctx) == 0) {
++		(void)vnode_close(mvp, FREAD, ctx);
++		vfs_context_rele(ctx);
++		return;
++	}
++
++	/* Locate GPT "cache" partition */
++	uint8_t blk[512];
++	if (santoni_sdhci_read_raw_blocks(1u, 1u, blk) != 0 || memcmp(blk, "EFI PART", 8) != 0) {
++		vfs_context_rele(ctx);
++		return;
++	}
++	uint64_t part_lba = le64(blk + 72);
++	uint32_t num_parts = le32(blk + 80);
++	uint32_t ent_sz = le32(blk + 84);
++	if (ent_sz < 128u || ent_sz > 512u || num_parts == 0) {
++		vfs_context_rele(ctx);
++		return;
++	}
++	if (num_parts > 128u) num_parts = 128u;
++	uint32_t ents_per_blk = 512u / ent_sz;
++	uint32_t nblks = (num_parts + ents_per_blk - 1u) / ents_per_blk;
++	uint64_t cache_lba = 0, cache_nblks = 0;
++	for (uint32_t b = 0; b < nblks && cache_lba == 0; b++) {
++		if (santoni_sdhci_read_raw_blocks(part_lba + b, 1u, blk) != 0) break;
++		for (uint32_t i = 0; i < ents_per_blk; i++) {
++			const uint8_t *e = blk + i * ent_sz;
++			uint64_t first = le64(e + 32), last = le64(e + 40);
++			if (first == 0 || last < first) continue;
++			char pname[16];
++			for (int k = 0; k < 15; k++) {
++				uint16_t ch = le16(e + 56 + 2 * k);
++				if (ch >= 'A' && ch <= 'Z') ch += 32;
++				pname[k] = (ch < 128) ? (char)ch : '?';
++			}
++			pname[15] = '\0';
++			if (strcmp(pname, "cache") == 0) {
++				cache_lba = first;
++				cache_nblks = last - first + 1u;
++				break;
++			}
++		}
++	}
++	if (cache_lba == 0 || cache_nblks < 16u) {
++		vfs_context_rele(ctx);
++		return;
++	}
++	if (santoni_sdhci_read_raw_blocks(cache_lba, 1u, blk) != 0) {
++		vfs_context_rele(ctx);
++		return;
++	}
++	struct santoni_stage_hdr hdr;
++	memcpy(&hdr, blk, sizeof(hdr));
++	if (memcmp(hdr.magic, "SNTIINST", 8) != 0 || hdr.version != 60u || hdr.count == 0 || hdr.count > 64u) {
++		vfs_context_rele(ctx);
++		return;
++	}
++	printf("SANTONI STAGE: installing %u entries from cache LBA %llu\n",
++	    hdr.count, (unsigned long long)cache_lba);
++
++	uint8_t *io_buf = (uint8_t *)kalloc_data(65536u, Z_WAITOK);
++	if (io_buf == NULL) {
++		vfs_context_rele(ctx);
++		return;
++	}
++	uint64_t cur_lba = cache_lba + 1u;
++	uint64_t end_lba = cache_lba + cache_nblks;
++	uint32_t installed = 0;
++	for (uint32_t idx = 0; idx < hdr.count && cur_lba < end_lba; idx++) {
++		if (santoni_sdhci_read_raw_blocks(cur_lba, 1u, blk) != 0) break;
++		cur_lba++;
++		struct santoni_stage_ent ent;
++		memcpy(&ent, blk, sizeof(ent));
++		if (memcmp(ent.magic, "FILE", 4) != 0) {
++			printf("SANTONI STAGE: bad entry magic at idx %u\n", idx);
++			break;
++		}
++		ent.path[sizeof(ent.path) - 1] = '\0';
++		ent.path2[sizeof(ent.path2) - 1] = '\0';
++		if (ent.flags == 1u) {
++			int merr = santoni_kern_mkdir(ent.path, (int)ent.mode);
++			printf("SANTONI STAGE: mkdir %s -> %d\n", ent.path, merr);
++			installed++;
++		} else if (ent.flags == 2u) {
++			int rerr = santoni_kern_rename(ent.path, ent.path2);
++			printf("SANTONI STAGE: rename %s -> %s (%d)\n", ent.path, ent.path2, rerr);
++			installed++;
++		} else if (ent.flags == 0u) {
++			uint64_t fsecs = ((uint64_t)ent.size + 511u) / 512u;
++			if (cur_lba + fsecs > end_lba) break;
++			vnode_t vp = NULLVP;
++			int oerr = vnode_open(ent.path, O_CREAT | FWRITE | O_TRUNC, (int)ent.mode, 0, &vp, ctx);
++			if (oerr != 0) {
++				printf("SANTONI STAGE: open %s failed err=%d\n", ent.path, oerr);
++				cur_lba += fsecs;
++				continue;
++			}
++			uint32_t rem = ent.size;
++			off_t off = 0;
++			uint64_t flba = cur_lba;
++			bool wok = true;
++			while (rem > 0) {
++				uint32_t chunk = (rem > 65536u) ? 65536u : rem;
++				uint32_t nsec = (chunk + 511u) / 512u;
++				if (santoni_sdhci_read_raw_blocks(flba, nsec, io_buf) != 0) {
++					wok = false;
++					break;
++				}
++				int resid = 0;
++				int werr = vn_rdwr(UIO_WRITE, vp, (caddr_t)io_buf, (int)chunk, off,
++				    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++				if (werr != 0 || resid != 0) {
++					printf("SANTONI STAGE: write %s err=%d resid=%d\n", ent.path, werr, resid);
++					wok = false;
++					break;
++				}
++				flba += nsec;
++				off += (off_t)chunk;
++				rem -= chunk;
++			}
++			(void)vnode_close(vp, FWRITE, ctx);
++			cur_lba += fsecs;
++			if (wok) {
++				printf("SANTONI STAGE: wrote %s (%u B, mode %o)\n", ent.path, ent.size, ent.mode);
++				installed++;
++			}
++		}
++	}
++	kfree_data(io_buf, 65536u);
++	if (installed == hdr.count) {
++		vnode_t dvp = NULLVP;
++		if (vnode_open(marker, O_CREAT | FWRITE | O_TRUNC, 0644, 0, &dvp, ctx) == 0) {
++			char okstr[4] = { 'v', '6', '0', '\n' };
++			int resid = 0;
++			(void)vn_rdwr(UIO_WRITE, dvp, okstr, 4, 0,
++			    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++			(void)vnode_close(dvp, FWRITE, ctx);
++		}
++	}
++	printf("SANTONI STAGE: done (%u/%u entries installed)\n", installed, hdr.count);
++	vfs_context_rele(ctx);
++}
++
+ #endif /* ARM64_BOARD_CONFIG_SANTONI */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index bb2a2bf..065ecbc 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -949,6 +949,12 @@ bsd_init(void)
+ #endif
+ 		}
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	{
++		extern void santoni_stage_install(void);
++		santoni_stage_install();
++	}
++#endif
+ 
+ 
+ #if CONFIG_NETBOOT
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 17f82e6..1042d6b 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -10034,6 +10034,31 @@ mkdir(proc_t p, struct mkdir_args *uap, __unused int32_t *retval)
+ 	           UIO_USERSPACE);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++int santoni_kern_mkdir(const char *path, int mode);
++int santoni_kern_rename(const char *from, const char *to);
++
++int
++santoni_kern_mkdir(const char *path, int mode)
++{
++	struct vnode_attr va;
++
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_mode, (mode & ACCESSPERMS));
++
++	return mkdir1at(vfs_context_kernel(), CAST_USER_ADDR_T(path), &va, AT_FDCWD,
++	           UIO_SYSSPACE);
++}
++
++int
++santoni_kern_rename(const char *from, const char *to)
++{
++	return renameat_internal(vfs_context_kernel(), AT_FDCWD,
++	           CAST_USER_ADDR_T(from), AT_FDCWD, CAST_USER_ADDR_T(to),
++	           UIO_SYSSPACE, 0);
++}
++#endif
++
+ int
+ mkdirat(proc_t p, struct mkdirat_args *uap, __unused int32_t *retval)
+ {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index cfa1596..162bade 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -171,6 +171,7 @@ public:
+ 	uint32_t      fScanStride;
+ 	uint32_t      fBootSrc, fBootStride;
+ 	uint32_t      fBootFmt, fBootUnpack;
++	uint32_t      fMdp5Flush;
+ 	bool          fMdp5Rgb0;
+ 	bool          directPresent(const uint8_t *rec);
+ 	void          scanFrom(uint64_t pa, uint32_t stride);
+@@ -524,14 +525,27 @@ AppleCLCD::start(IOService *provider)
+ 		}
+ 		int mdp_flip = 1;
+ 		(void)PE_parse_boot_argn("ugg_mdp_flip", &mdp_flip, sizeof(mdp_flip));
+-		if (mdp_flip == 1 && fBpp == 3 && !fScalePanel && fWidth == 720 && fHeight == 1280) {
++		if (mdp_flip == 1 && fBpp == 3 && fWidth == 720 && fHeight == 1280) {
+ 			volatile uint32_t *ctl0 = (volatile uint32_t *)ml_io_map(0x01a02000, 0x1000);
+-			volatile uint32_t *rgb0 = (volatile uint32_t *)ml_io_map(0x01a15000, 0x1000);
+ 			volatile uint32_t *smmu = (volatile uint32_t *)ml_io_map(0x01e35000, 0x1000);
++			static const struct { uint32_t pa; uint32_t flush; } cands[] = {
++				{ 0x01a15000u, 0x00020008u }, /* RGB0 */
++				{ 0x01a05000u, 0x00020001u }, /* VIG0 */
++				{ 0x01a25000u, 0x00020800u }, /* DMA0 */
++			};
++			volatile uint32_t *rgb0 = NULL;
++			uint32_t matched_flush = 0;
++			for (unsigned ci = 0; ci < 3u; ci++) {
++				volatile uint32_t *cand = (volatile uint32_t *)ml_io_map(cands[ci].pa, 0x1000);
++				if (cand != NULL && cand[0x14 / 4] == (uint32_t)fPhys &&
++				    cand[0x00 / 4] == ((fHeight << 16) | fWidth) &&
++				    cand[0x0c / 4] == ((fHeight << 16) | fWidth)) {
++					rgb0 = cand;
++					matched_flush = cands[ci].flush;
++					break;
++				}
++			}
+ 			if (ctl0 != NULL && rgb0 != NULL && smmu != NULL &&
+-			    rgb0[0x14 / 4] == (uint32_t)fPhys &&
+-			    rgb0[0x00 / 4] == ((fHeight << 16) | fWidth) &&
+-			    rgb0[0x0c / 4] == ((fHeight << 16) | fWidth) &&
+ 			    (smmu[0x00 / 4] & 1u) == 0u &&
+ 			    (fRowBytes & 0x3fu) == 0u) {
+ 				vm_size_t fsz = (vm_size_t)fRowBytes * fHeight;
+@@ -556,12 +570,15 @@ AppleCLCD::start(IOService *provider)
+ 					fBootUnpack = rgb0[0x34 / 4];
+ 					fScanPhys = fBootSrc;
+ 					fScanStride = fBootStride;
++					fMdp5Flush = matched_flush;
+ 					fMdp5Rgb0 = true;
+ 					sweet_cons_fb = this;
+ 					sweet_console_show_hook = sweet_cons_show;
+-					sweet_scanout_set_geometry(fWidth, fHeight, fLogicalW, fLogicalH);
+-					IOLog("UGG MDP5: RGB0 32-bpp HW flip enabled (buf0=%#llx buf1=%#llx stride=%u boot_fmt=%#x)\n",
+-					    fFlipPhys[0], fFlipPhys[1], fRowBytes, fBootFmt);
++					if (!fScalePanel) {
++						sweet_scanout_set_geometry(fWidth, fHeight, fLogicalW, fLogicalH);
++					}
++					IOLog("UGG MDP5: RGB0 32-bpp HW flip enabled (buf0=%#llx buf1=%#llx stride=%u boot_fmt=%#x flush=%#x scaled=%d)\n",
++					    fFlipPhys[0], fFlipPhys[1], fRowBytes, fBootFmt, fMdp5Flush, fScalePanel ? 1 : 0);
+ 				}
+ 			} else {
+ 				IOLog("UGG MDP5: RGB0 flip skipped (smmu=%#x rgb0_addr=%#x)\n",
+@@ -645,7 +662,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			    fb->fLastVA ? fb->fLastVA :
+ 			    fb->fConsShown ?
+ 			    (const uint8_t *)fb->fCons->getBytesNoCopy() : (const uint8_t *)fb->fPixels;
+-			uint32_t srcStride = (!front && fb->fLastVA) ? fb->fLastStride : fb->fRowBytes;
++			uint32_t srcStride = (!front && fb->fLastVA) ? fb->fLastStride :
++			    (!front && fb->fScalePanel) ? fb->fComposeStride : fb->fRowBytes;
+ 			IOLockUnlock(fb->fLock);
+ 			if (step <= SWEET_FB_FADE_STEPS) {
+ 				fb->fadeStep(src, srcStride, step);
+@@ -698,7 +716,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	if (rec != NULL) {
+ 		fb->present(rec);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+-		if (fb->fBpp == 3 && (fb->fFlip[0] == NULL || fb->fLastVA == NULL)) {
++		if (fb->fBpp == 3 && (fb->fFlip[0] == NULL || fb->fMdp5Rgb0 || fb->fLastVA == NULL)) {
+ 			/* santoni/ugg: present() already copied pixels (to 24-bpp
+ 			 * panel DRAM or the MDP5 back-flip buffer) before returning.
+ 			 * Release IOSurface holds immediately unless MDP is directly
+@@ -794,7 +812,7 @@ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride)
+ 		fVig0[0x14 / 4] = (uint32_t)pa;
+ 		fVig0[0x24 / 4] = stride;
+ 		__asm__ volatile("dsb sy" ::: "memory");
+-		fCtl0[0x18 / 4] = 0x00020008u;  /* flush RGB0 (bit 3) + CTL (bit 17) */
++		fCtl0[0x18 / 4] = fMdp5Flush ? fMdp5Flush : 0x00020008u;
+ 		__asm__ volatile("dsb sy" ::: "memory");
+ 		fScanPhys = pa;
+ 		fScanStride = stride;
+@@ -900,6 +918,56 @@ sweet_bgra_to_bgr24(uintptr_t panel, uint32_t panelStride, const uint8_t *src,
+ 	}
+ }
+ 
++static void
++sweet_bgra_to_bgra_scaled(uint8_t *dst, uint32_t dstStride, uint32_t dstW, uint32_t dstH,
++    const uint8_t *src, uint32_t srcStride, uint32_t srcW, uint32_t srcH)
++{
++	if (dstW == 0 || dstH == 0 || srcW == 0 || srcH == 0) {
++		return;
++	}
++	static uint16_t sx_lut32[1024];
++	static uint32_t lut32_dw = 0, lut32_sw = 0;
++	uint64_t xstep = ((uint64_t)srcW << 32) / dstW;
++	uint64_t ystep = ((uint64_t)srcH << 32) / dstH;
++	bool use_lut = (dstW <= 1024u && srcW <= 65535u);
++	if (use_lut && (lut32_dw != dstW || lut32_sw != srcW)) {
++		uint64_t xp = xstep >> 1;
++		for (uint32_t i = 0; i < dstW; i++, xp += xstep) {
++			uint32_t sx = (uint32_t)(xp >> 32);
++			if (sx >= srcW) sx = srcW - 1u;
++			sx_lut32[i] = (uint16_t)sx;
++		}
++		lut32_dw = dstW;
++		lut32_sw = srcW;
++	}
++	uint64_t yp = ystep >> 1;
++	for (uint32_t y = 0; y < dstH; y++, yp += ystep) {
++		uint32_t sy = (uint32_t)(yp >> 32);
++		if (sy >= srcH) sy = srcH - 1u;
++		const uint32_t *in = (const uint32_t *)(src + (uint64_t)sy * srcStride);
++		uint32_t *out = (uint32_t *)(dst + (uint64_t)y * dstStride);
++		if (use_lut) {
++			uint32_t x = 0;
++			for (; x + 4u <= dstW; x += 4u) {
++				out[x]     = in[sx_lut32[x]];
++				out[x + 1] = in[sx_lut32[x + 1]];
++				out[x + 2] = in[sx_lut32[x + 2]];
++				out[x + 3] = in[sx_lut32[x + 3]];
++			}
++			for (; x < dstW; x++) {
++				out[x] = in[sx_lut32[x]];
++			}
++		} else {
++			uint64_t xp = xstep >> 1;
++			for (uint32_t x = 0; x < dstW; x++, xp += xstep) {
++				uint32_t sx = (uint32_t)(xp >> 32);
++				if (sx >= srcW) sx = srcW - 1u;
++				out[x] = in[sx];
++			}
++		}
++	}
++}
++
+ static void
+ sweet_bgra_to_bgr24_scaled(uintptr_t panel, uint32_t panelStride, uint32_t dstW, uint32_t dstH,
+     const uint8_t *src, uint32_t srcStride, uint32_t srcW, uint32_t srcH)
+@@ -1269,7 +1337,7 @@ AppleCLCD::flipFrom(const uint8_t *src, uint32_t srcStride)
+ bool
+ AppleCLCD::directPresent(const uint8_t *rec)
+ {
+-	if (fVig0 == NULL) {
++	if (fVig0 == NULL || fScalePanel) {
+ 		return false;
+ 	}
+ 	uint32_t mask = get32(rec, 0x104), layer = 32, n = 0;
+@@ -1477,7 +1545,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 	 * flip, like the direct path. Composing into the scanned, uncached boot
+ 	 * framebuffer showed every multi-layer frame (dims, apps) drawn top-down.
+ 	 */
+-	uint8_t *dst = fFlip[0] != NULL ? backBuffer() : (uint8_t *)fPixels;
++	uint8_t *dst = (fFlip[0] != NULL && !fScalePanel) ? backBuffer() : (uint8_t *)fPixels;
+ 	if (fFlip[0] == NULL && fVig0 != NULL && fScanPhys != fBootSrc) {
+ 		scanFrom(fBootSrc, fBootStride);
+ 	}
+@@ -1493,9 +1561,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 	}
+ 
+-	/* Fast-path single fullscreen 32-bit layer directly to 24-bit BGR panel
+-	 * without intermediate 3.7 MiB shadow copy into fPixels. */
+-	if (fBpp == 3 && fFlip[0] == NULL && fPanelVA != 0 && fOffX == 0 && fOffY == 0) {
++	/* Fast-path single fullscreen 32-bit layer: either scaled directly into
++	 * cached 32-bpp MDP5 back buffer + HW VSync page flip, or 24-bit panel copy. */
++	if (fBpp == 3 && ((fFlip[0] != NULL && fMdp5Rgb0 && fScalePanel) || (fFlip[0] == NULL && fPanelVA != 0)) && fOffX == 0 && fOffY == 0) {
+ 		uint32_t nlayers = 0, single = 0;
+ 		for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
+ 			if ((mask & (1u << i)) && get32(rec, 0x54 + 4 * i) != 0) { single = i; nlayers++; }
+@@ -1523,13 +1591,18 @@ AppleCLCD::present(const uint8_t *rec)
+ 						    fScalePanel ? "-scaled" : "", get32(rec, 0x50), sid, s->width, s->height, s->bytesPerRow);
+ 					}
+ 					uint64_t bt0 = mach_absolute_time();
+-					if (fScalePanel) {
++					if (fFlip[0] != NULL && fMdp5Rgb0 && fScalePanel) {
++						sweet_bgra_to_bgra_scaled(backBuffer(), fRowBytes, fWidth, fHeight,
++						    (const uint8_t *)(src + s->offset), s->bytesPerRow, cw, ch);
++						flipBack();
++					} else if (fScalePanel) {
+ 						sweet_bgra_to_bgr24_scaled(fPanelVA, fPanelStride, fWidth, fHeight,
+ 						    (const uint8_t *)(src + s->offset), s->bytesPerRow, cw, ch);
++						__asm__ volatile("dsb sy" ::: "memory");
+ 					} else {
+ 						sweet_bgra_to_bgr24(fPanelVA, fPanelStride, (const uint8_t *)(src + s->offset), s->bytesPerRow, fWidth, fHeight);
++						__asm__ volatile("dsb sy" ::: "memory");
+ 					}
+-					__asm__ volatile("dsb sy" ::: "memory");
+ 					{
+ 						static uint64_t prof_blit_ns;
+ 						static uint32_t prof_blit_n, prof_blit_tot;
+@@ -1638,6 +1711,12 @@ AppleCLCD::present(const uint8_t *rec)
+ 		s->release();
+ 	}
+ 	if (fFlip[0] != NULL) {
++#if defined(SANTONI)
++		if (fMdp5Rgb0 && fScalePanel && fPixels != 0) {
++			sweet_bgra_to_bgra_scaled(backBuffer(), fRowBytes, fWidth, fHeight,
++			    (const uint8_t *)fPixels, fComposeStride, fComposeW, fComposeH);
++		}
++#endif
+ 		flipBack();
+ #if defined(SANTONI)
+ 		if (fMdp5Rgb0) {
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 20015dd..4125428 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -663,7 +663,7 @@ Lsweet_mark_pixel:
+ 	mov		x0, #(ARM_TTE_EMPTY)				// Load invalid entry template
+ 	mov		x1, x25								// Start at V=P pagetable root
+ 	mov		x2, #(TTE_PGENTRIES)				// Load number of entries per page
+-	lsl		x2, x2, #2							// Shift by 2 for num entries on 4 pages
++	lsl		x2, x2, #3							// Shift by 3 for num entries on 8 pages (santoni lower-bank L2)
+ 
+ Linvalidate_bootstrap:							// do {
+ 	str		x0, [x1], #(1 << TTE_SHIFT)			//   Invalidate and advance
+@@ -749,17 +749,28 @@ Lkernelcache_base_found:
+ 
+ #if defined(SANTONI)
+ 	/*
+-	 * Splash framebuffer: two 2MB Normal-NC blocks (0x90000000 - 0x90400000)
+-	 * in the EXISTING V=P L2 table. Both framebuffer and RAM use L1 index 0.
+-	 * In 4K mode, all bring-up RAM is below 4GB, so the first V=P L2 page is
+-	 * bootstrap_pagetables + 2*PGBYTES.
++	 * Splash framebuffer: two 2MB Normal-NC blocks (0x90000000 - 0x90400000).
++	 * If kernel physical base (x23) is in the lower DRAM bank (< 0x80000000,
++	 * e.g. 0x28000000 on 3GB santoni), TTBR0 L1[2] (0x80000000..0xBFFFFFFF)
++	 * is empty: point L1[2] to a clean L2 page at x25 + 4*PGBYTES so ONLY the
++	 * 4 MiB splash is mapped (zero speculative reads of XPU modem/TZ).
++	 * If x23 >= 0x80000000, reuse the existing V=P L2 page at x25 + 2*PGBYTES.
+ 	 */
++	MOV64	x10, 0x80000000
++	cmp		x23, x10
++	b.hs	Lsantoni_fb_hi
++	add		x13, x25, #(4 * PGBYTES)
++	orr		x11, x13, #(ARM_TTE_TYPE_TABLE | ARM_TTE_VALID)
++	str		x11, [x25, #(2 << TTE_SHIFT)]
++	b		Lsantoni_fb_map
++Lsantoni_fb_hi:
++	add		x13, x25, #(2 * PGBYTES)
++Lsantoni_fb_map:
+ 	MOV64	x10, 0x90000000
+ 	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
+ 	orr		x11, x11, x10
+ 	and		x12, x10, #(ARM_TT_L2_INDEX_MASK)
+ 	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
+-	add		x13, x25, #(2 * PGBYTES)
+ 	str		x11, [x13, x12, lsl #TTE_SHIFT]
+ 
+ 	/* Second 2MB block: 0x90200000 */
