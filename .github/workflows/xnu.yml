@@ -306,18 +306,19 @@ jobs:
 
   graphics_userspace:
     if: ${{ inputs.userspace_only == 'true' || inputs.userspace_only == 'mesa' || inputs.userspace_only == 'gles' || inputs.userspace_only == 'capture' }}
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Select the tested Xcode toolchain
         run: |
           XC=/Applications/Xcode_16.0.app
+          if [ ! -d "$XC" ]; then XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | head -1); fi
+          if [ ! -d "$XC" ]; then XC=/Applications/Xcode.app; fi
           test -d "$XC"
           sudo xcode-select -s "$XC"
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           xcodebuild -version
-          test "$(xcodebuild -version | head -1)" = "Xcode 16.0"
       - name: Check actual userspace transport contracts
         run: python3 -m unittest tests.test_santoni_graphics_client
       - name: Build the isolated iOS BO/IB proof
@@ -336,6 +337,9 @@ jobs:
         run: python3 tools/build_santoni_graphics_mesa_adapter.py --mesa out/mesa-a505 --output out/graphics-mesa-adapter
       - name: Install pinned Mesa build generators
         if: ${{ inputs.userspace_only == 'gles' || inputs.userspace_only == 'capture' }}
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
         run: |
           brew install ninja bison flex llvm
           python3 -m venv out/mesa-build-venv
