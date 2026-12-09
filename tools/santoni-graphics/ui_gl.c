@@ -1,6 +1,18 @@
 /* Actual Mesa calls for the UI transfer core; no system OpenGLES linkage. */
 #include "ui_gl.h"
 #include <GLES3/gl3.h>
+#include <stdio.h>
+static void gl_drain_errors(void)
+{
+    GLenum err;
+    static unsigned drained;
+    while((err=glGetError())!=GL_NO_ERROR) {
+        if(++drained<=8u) {
+            fprintf(stderr,"UGG GL: drained pre-transfer err #%u = 0x%x\n",drained,(unsigned)err);
+            (void)fflush(stderr);
+        }
+    }
+}
 static bool gl_ok(struct sgfx_ui_gl *c)
 {
     GLenum error=glGetError();
@@ -9,7 +21,11 @@ static bool gl_ok(struct sgfx_ui_gl *c)
     c->failed=true;return false;
 }
 static bool gl_current(struct sgfx_ui_gl *c)
-{return c && !c->failed && c->gles && sgfx_gles_current(c->gles) && gl_ok(c);}
+{
+    if(!c || c->failed || !c->gles || !sgfx_gles_current(c->gles))return false;
+    gl_drain_errors();
+    return true;
+}
 static bool gl_fence(void *context,uint32_t *submitted,uint32_t *completed)
 {
     struct sgfx_ui_gl *c=context;
@@ -90,6 +106,23 @@ static int gl_upload_direct(void *context,uint32_t width,uint32_t height,uint32_
     bool ok=gl_ok(c);bool restored=pixel_end(c,false,&saved,row_len);
     return (ok && restored)?1:-1;
 }
+static int gl_upload_rgha(void *context,uint32_t width,uint32_t height,uint32_t stride,
+    const uint8_t *pixels)
+{
+    struct sgfx_ui_gl *c=context;
+    unsigned api=sgfx_gles_api(c->gles);
+    if(api<3u || (stride&7u)!=0u)return 0;
+    struct pixel_state saved={0};
+    if(!gl_current(c) || !pixel_begin(c,false,&saved))return -1;
+    GLint row_len=0;
+    if(stride!=width*8u) {row_len=(GLint)(stride/8u);glPixelStorei(GL_UNPACK_ROW_LENGTH,row_len);}
+    glTexImage2D(GL_TEXTURE_2D,0,0x881a/*GL_RGBA16F*/,(GLsizei)width,(GLsizei)height,0,
+        GL_RGBA,0x140bu/*GL_HALF_FLOAT*/,pixels);
+    GLenum err=glGetError();
+    bool restored=pixel_end(c,false,&saved,row_len);
+    if(!restored)return -1;
+    return (err==GL_NO_ERROR)?1:0;
+}
 static bool gl_readback(void *context,uint32_t width,uint32_t height,uint8_t *pixels)
 {
     struct sgfx_ui_gl *c=context;struct pixel_state saved={0};
@@ -129,7 +162,7 @@ bool sgfx_ui_gl_ops(struct sgfx_ui_gl *context,struct sgfx_ui_transfer_ops *ops)
         .context=context,.upload_rgba=gl_upload,.finish=gl_finish,
         .read_rgba=gl_readback,.fence_status=gl_fence,
         .upload_direct=gl_upload_direct,.read_bgra=gl_readback_bgra,
-        .wait_idle=gl_wait_idle
+        .wait_idle=gl_wait_idle,.upload_rgha=gl_upload_rgha
     };
     return true;
 }

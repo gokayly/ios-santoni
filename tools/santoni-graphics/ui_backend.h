@@ -24,10 +24,21 @@ struct sgfx_ui_mesa_group {
 struct sgfx_ui_mesa {struct sgfx_ui_gl gl;uint32_t read_fbo;
     uint32_t texture_2d[SGFX_UI_UNITS],texture_rect[SGFX_UI_UNITS];
     uint64_t tex_units_mask,rect_units_mask,rect_init[64];
-    uint32_t bound_fbo,last_dirty_tex;
+    uint32_t bound_fbo,last_dirty_tex,current_program,active_unit;
     uint32_t meta_gen,last_prog_name,last_prog_gen,last_prog_rect_count;
     int32_t last_prog_scales[SGFX_UI_RECT_SAMPLERS],last_prog_samplers[SGFX_UI_RECT_SAMPLERS];
-    bool any_rect_program,fbo_tracked;
+    bool any_rect_program,fbo_tracked,active_unit_tracked,has_last_matrix;
+    float last_matrix[16];
+    /* Synthesized GLES 3.0 programs for CoreAnimation program==0 filter draws. */
+    uint32_t ca_plain,ca_table,ca_masking,ca_vibrant,ca_box,ca_blur4;
+    int32_t ca_plain_mat,ca_plain_inv,ca_plain_texed;
+    int32_t ca_table_mat,ca_table_inv;
+    int32_t ca_mask_mat,ca_mask_inv,ca_mask_col;
+    int32_t ca_vib_mat,ca_vib_inv,ca_vib_fbinv,ca_vib_col;
+    int32_t ca_box_mat,ca_box_inv,ca_box_pl;
+    int32_t ca_blur4_mat,ca_blur4_inv,ca_blur4_pl;
+    uint32_t ca_behind_tex,ca_behind_w,ca_behind_h;
+    bool ca_progs_failed;
     struct sgfx_ui_fbo_cache fbo_map[64];
     struct sgfx_ui_shader_record shaders[SGFX_UI_SHADERS];
     struct sgfx_ui_program_record programs[SGFX_UI_SHADERS];

@@ -248,6 +248,7 @@ def build(seed=None, qemu=False, native=False, iphone8=False):
         ('target-type', cstr('D22')),
         ('target-sub-type', cstr('D22AP')),
         ('manufacturer', cstr('Apple Inc.')),
+        ('platform-name', cstr('t8015')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
     ], [chosen, defaults, cpus, arm_io, fbcon, buttons, sdhci] + product)

@@ -13,6 +13,7 @@
 
 typedef void (*ugg_ca_uniform_fn)(void *, unsigned, size_t, size_t, const float *);
 static ugg_ca_uniform_fn original_uniform;
+static void *volatile ca_context;
 static float function_values[90][20];
 static uint8_t function_given[90];
 
@@ -20,6 +21,7 @@ static void
 forward_uniform(void *context, unsigned index, size_t components, size_t count,
     const float *values)
 {
+    ca_context = context;
     const uint8_t *function = *(const uint8_t *const *)((const uint8_t *)context + 0x10);
     if (function != NULL) {
         unsigned fn_id = function[0x10];
@@ -30,6 +32,28 @@ forward_uniform(void *context, unsigned index, size_t components, size_t count,
         }
     }
     original_uniform(context, index, components, count, values);
+}
+
+unsigned
+ugg_ca_current_function(void)
+{
+    const uint8_t *ctx = (const uint8_t *)ca_context;
+    if (ctx == NULL) {
+        return 90u;
+    }
+    const uint8_t *function = *(const uint8_t *const *)(ctx + 0x10);
+    return function != NULL ? (unsigned)function[0x10] : 90u;
+}
+
+bool
+ugg_ca_get_uniforms(unsigned fn_id, float out[20], uint8_t *count)
+{
+    if (fn_id >= 90u || out == NULL || count == NULL || function_given[fn_id] == 0u) {
+        return false;
+    }
+    *count = function_given[fn_id];
+    memcpy(out, function_values[fn_id], (size_t)(*count) * sizeof(float));
+    return true;
 }
 
 void

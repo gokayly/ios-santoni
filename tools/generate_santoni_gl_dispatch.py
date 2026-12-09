@@ -38,6 +38,7 @@ SPECIAL={name:'sgfx_ui_'+name[2:] for name in (
     'glGenerateMipmapEXT','glTexParameteri','glTexParameterf','glTexParameterfv','glTexParameteriv',
     'glGetTexParameterfv','glGetTexParameteriv','glGetTexLevelParameteriv',
     'glFramebufferTexture2DEXT','glBindFramebufferEXT','glBlitFramebufferEXT','glShaderSourceARB','glLinkProgramARB',
+    'glUseProgramObjectARB','glUniformMatrix4fv','glActiveTexture',
     'glDrawArrays','glDrawElements','glDrawArraysInstanced','glDrawElementsInstanced',
     'glClear','glClearBufferiv','glClearBufferuiv','glClearBufferfv','glClearBufferfi',
     'glDrawRangeElements','glGetString','glGetError','glGetIntegerv','glDeleteFramebuffersEXT',

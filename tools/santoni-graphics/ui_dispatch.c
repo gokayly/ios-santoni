@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+extern unsigned ugg_ca_current_function(void);
+extern bool ugg_ca_get_uniforms(unsigned fn_id, float out[20], uint8_t *count);
 bool sgfx_ui_bind(void *context)
 {return context && sgfx_ui_context_bind(context);}
 void sgfx_ui_unsupported(void *context,unsigned slot)
@@ -34,11 +36,46 @@ static bool handle(void *context,GLhandleARB value,GLuint *out)
 }
 static int unit(void *context)
 {
+    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
+    if(m && m->active_unit_tracked)return (int)m->active_unit;
     GLint active=0;glGetIntegerv(GL_ACTIVE_TEXTURE,&active);
     if(active<(GLint)GL_TEXTURE0 || (unsigned)(active-GL_TEXTURE0)>=SGFX_UI_UNITS) {
         sgfx_ui_unsupported(context,342);return -1;
     }
-    return active-(GLint)GL_TEXTURE0;
+    int u=active-(GLint)GL_TEXTURE0;
+    if(m) {m->active_unit=(uint32_t)u;m->active_unit_tracked=true;}
+    return u;
+}
+void sgfx_ui_ActiveTexture(void *context,GLenum texture)
+{
+    sgfx_ui_trace_slot(342,"glActiveTexture");
+    if(!sgfx_ui_bind(context))return;
+    glActiveTexture(texture);
+    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
+    if(m && texture>=GL_TEXTURE0 && (unsigned)(texture-GL_TEXTURE0)<SGFX_UI_UNITS) {
+        m->active_unit=(uint32_t)(texture-GL_TEXTURE0);
+        m->active_unit_tracked=true;
+    }
+}
+void sgfx_ui_UseProgramObjectARB(void *context,GLhandleARB object)
+{
+    sgfx_ui_trace_slot(600,"glUseProgramObjectARB");
+    GLuint name;if(!handle(context,object,&name))return;
+    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
+    if(m)m->current_program=name;
+    glUseProgram(name);
+}
+void sgfx_ui_UniformMatrix4fv(void *context,GLint location,GLsizei count,GLboolean transpose,const GLfloat *value)
+{
+    sgfx_ui_trace_slot(620,"glUniformMatrix4fv");
+    if(!sgfx_ui_bind(context))return;
+    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
+    if(m && value && count>=1 && !transpose) {
+        memcpy(m->last_matrix,value,sizeof(m->last_matrix));
+        m->has_last_matrix=true;
+    }
+    if(m && m->current_program==0u)return;
+    glUniformMatrix4fv(location,count,transpose,value);
 }
 GLenum sgfx_ui_target(void *context,GLenum target)
 {
@@ -580,10 +617,420 @@ static void after_draw(void *context)
     if(!fbo || type!=GL_TEXTURE)return;
     if(name>0)sgfx_ui_context_dirty(context,(GLuint)name);
 }
+static const char ca_zero_vs[]=
+    "#version 300 es\n"
+    "uniform highp mat4 vertex_matrix;\n"
+    "in highp vec4 vertex_position;\n"
+    "in highp vec4 vertex_color;\n"
+    "in highp vec2 vertex_texcoord0;\n"
+    "out highp vec4 color;\n"
+    "out highp vec2 texcoord;\n"
+    "void main() {\n"
+    "  gl_Position = vertex_matrix * vertex_position;\n"
+    "  color = vertex_color;\n"
+    "  texcoord = vertex_texcoord0;\n"
+    "}\n";
+static const char ca_plain_fs[]=
+    "#version 300 es\n"
+    "uniform highp sampler2D texture0;\n"
+    "uniform highp vec2 u_tex_inv;\n"
+    "uniform highp float textured;\n"
+    "in highp vec4 color;\n"
+    "in highp vec2 texcoord;\n"
+    "out highp vec4 result;\n"
+    "void main() {\n"
+    "  result = textured > 0.5 ? color * texture(texture0, texcoord * u_tex_inv) : color;\n"
+    "}\n";
+static const char ca_table_fs[]=
+    "#version 300 es\n"
+    "uniform highp sampler2D texture0;\n"
+    "uniform highp sampler2D table;\n"
+    "uniform highp vec2 u_tex_inv;\n"
+    "in highp vec4 color;\n"
+    "in highp vec2 texcoord;\n"
+    "out highp vec4 result;\n"
+    "const highp float white = 0.284, amount = 1.0, overlay = 0.31;\n"
+    "void main() {\n"
+    "  highp vec4 behind = texture(texture0, texcoord * u_tex_inv);\n"
+    "  highp vec4 entry = texture(table, vec2(dot(behind.rgb, vec3(0.2125, 0.7154, 0.0721)), 0.5));\n"
+    "  highp vec4 bar = clamp(entry + vec4(vec3(white), 1.0), 0.0, 1.0) * amount;\n"
+    "  highp vec4 under = behind * (1.0 - bar.a) + bar;\n"
+    "  highp vec4 over = under * overlay;\n"
+    "  highp vec3 dark = 2.0 * under.rgb * over.rgb;\n"
+    "  highp vec3 light = over.a * under.a - 2.0 * (under.a - under.rgb) * (over.a - over.rgb);\n"
+    "  highp vec3 both = mix(dark, light, step(under.a * 0.5, under.rgb));\n"
+    "  highp float opacity = over.a + under.a * (1.0 - over.a);\n"
+    "  result = vec4(clamp(both + over.rgb * (1.0 - under.a) + under.rgb * (1.0 - over.a), 0.0, opacity), opacity);\n"
+    "}\n";
+static const char ca_masking_fs[]=
+    "#version 300 es\n"
+    "uniform highp sampler2D texture0;\n"
+    "uniform highp vec2 u_tex_inv;\n"
+    "uniform highp vec4 colours[5];\n"
+    "in highp vec4 color;\n"
+    "in highp vec2 texcoord;\n"
+    "out highp vec4 result;\n"
+    "void main() {\n"
+    "  highp vec4 s = color * texture(texture0, texcoord * u_tex_inv);\n"
+    "  result = clamp(s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4], 0.0, 1.0);\n"
+    "}\n";
+static const char ca_vibrant_fs[]=
+    "#version 300 es\n"
+    "uniform highp sampler2D texture0;\n"
+    "uniform highp sampler2D behind_tex;\n"
+    "uniform highp vec2 u_tex_inv;\n"
+    "uniform highp vec2 u_fb_inv;\n"
+    "uniform highp vec4 colours[5];\n"
+    "in highp vec4 color;\n"
+    "in highp vec2 texcoord;\n"
+    "out highp vec4 result;\n"
+    "void main() {\n"
+    "  highp vec4 layer = color * texture(texture0, texcoord * u_tex_inv);\n"
+    "  highp vec4 behind = texture(behind_tex, gl_FragCoord.xy * u_fb_inv);\n"
+    "  highp vec4 s = behind;\n"
+    "  s.rgb = s.rgb / max(s.a, 0.005);\n"
+    "  s = s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4];\n"
+    "  s.a = clamp(s.a, 0.0, 1.0);\n"
+    "  s.rgb = clamp(s.rgb * s.a, 0.0, 1.0);\n"
+    "  result = mix(behind, s, layer.a);\n"
+    "}\n";
+static const char ca_box_fs[]=
+    "#version 300 es\n"
+    "uniform highp sampler2D texture0;\n"
+    "uniform highp vec2 u_tex_inv;\n"
+    "uniform highp vec2 places[4];\n"
+    "in highp vec4 color;\n"
+    "in highp vec2 texcoord;\n"
+    "out highp vec4 result;\n"
+    "void main() {\n"
+    "  highp vec2 middle = texcoord * u_tex_inv;\n"
+    "  highp vec4 sum = vec4(0.0);\n"
+    "  for (int i = 0; i < 4; i++) {\n"
+    "    sum += texture(texture0, middle + places[i]) + texture(texture0, middle - places[i]);\n"
+    "    sum += texture(texture0, middle + places[i] * vec2(1.0, -1.0)) + texture(texture0, middle + places[i] * vec2(-1.0, 1.0));\n"
+    "  }\n"
+    "  result = sum * 0.0625;\n"
+    "}\n";
+static const char ca_blur4_fs[]=
+    "#version 300 es\n"
+    "uniform highp sampler2D texture0;\n"
+    "uniform highp vec2 u_tex_inv;\n"
+    "uniform highp vec2 places[4];\n"
+    "in highp vec4 color;\n"
+    "in highp vec2 texcoord;\n"
+    "out highp vec4 result;\n"
+    "void main() {\n"
+    "  highp vec2 middle = texcoord * u_tex_inv;\n"
+    "  result = 0.25 * (texture(texture0, middle + places[0]) + texture(texture0, middle + places[1]) +\n"
+    "      texture(texture0, middle + places[2]) + texture(texture0, middle + places[3]));\n"
+    "}\n";
+static GLuint ca_build_prog(const char *fs_src,const char *tag)
+{
+    GLuint vs=glCreateShader(GL_VERTEX_SHADER),fs=glCreateShader(GL_FRAGMENT_SHADER);
+    if(!vs || !fs) {if(vs)glDeleteShader(vs);if(fs)glDeleteShader(fs);return 0;}
+    const GLchar *vpart=ca_zero_vs,*fpart=fs_src;
+    glShaderSource(vs,1,&vpart,NULL);glCompileShader(vs);
+    glShaderSource(fs,1,&fpart,NULL);glCompileShader(fs);
+    GLint vok=0,fok=0;glGetShaderiv(vs,GL_COMPILE_STATUS,&vok);glGetShaderiv(fs,GL_COMPILE_STATUS,&fok);
+    if(!vok || !fok) {
+        char logbuf[256]={0};
+        if(!vok)glGetShaderInfoLog(vs,(GLsizei)sizeof(logbuf)-1,NULL,logbuf);
+        else glGetShaderInfoLog(fs,(GLsizei)sizeof(logbuf)-1,NULL,logbuf);
+        fprintf(stderr,"UGG CA ZERO: shader compile FAIL (%s): %.200s\n",tag,logbuf);
+        (void)fflush(stderr);
+        glDeleteShader(vs);glDeleteShader(fs);return 0;
+    }
+    GLuint p=glCreateProgram();
+    if(!p) {glDeleteShader(vs);glDeleteShader(fs);return 0;}
+    glAttachShader(p,vs);glAttachShader(p,fs);
+    glBindAttribLocation(p,0,"vertex_position");
+    glBindAttribLocation(p,1,"vertex_color");
+    glBindAttribLocation(p,2,"vertex_texcoord0");
+    glLinkProgram(p);
+    glDeleteShader(vs);glDeleteShader(fs);
+    GLint linked=0;glGetProgramiv(p,GL_LINK_STATUS,&linked);
+    if(!linked) {
+        char logbuf[256]={0};glGetProgramInfoLog(p,(GLsizei)sizeof(logbuf)-1,NULL,logbuf);
+        fprintf(stderr,"UGG CA ZERO: prog link FAIL (%s): %.200s\n",tag,logbuf);
+        (void)fflush(stderr);
+        glDeleteProgram(p);return 0;
+    }
+    return p;
+}
+static uint32_t current_color_tex(struct sgfx_ui_mesa *m)
+{
+    if(m->fbo_tracked) {
+        if(!m->bound_fbo)return 0u;
+        for(unsigned k=0;k<64u;k++) {
+            if(m->fbo_map[k].fbo==m->bound_fbo)return m->fbo_map[k].is_tex?m->fbo_map[k].color_tex:0u;
+        }
+    }
+    GLint fbo=0,type=0,name=0;glGetIntegerv(GL_FRAMEBUFFER_BINDING,&fbo);
+    if(fbo) {
+        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,&type);
+        if(type==GL_TEXTURE)glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,&name);
+    }
+    return name>0?(uint32_t)name:0u;
+}
+struct ca_zero_state {
+    bool active,restored_blend,restored_unit0,restored_unit1,restored_active;
+    GLint att[3];
+    GLenum prev_active;
+    uint32_t prev_unit0_tex,prev_unit1_tex;
+};
+/* Returns 1 if a synthesized CA filter program was bound, 0 if caller has a real
+ * GL program, or -1 if this program==0 draw must be skipped (e.g. self-read). */
+static int ca_zero_draw_begin(void *context,struct ca_zero_state *st)
+{
+    memset(st,0,sizeof(*st));
+    if(!sgfx_ui_bind(context))return -1;
+    struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);if(!m)return -1;
+    if(m->current_program!=0u)return 0;
+    if(sgfx_ui_context_api(context)<3u || m->ca_progs_failed)return -1;
+    uint32_t tex0=m->texture_rect[0]?m->texture_rect[0]:m->texture_2d[0];
+    uint32_t tex1=m->texture_rect[1]?m->texture_rect[1]:m->texture_2d[1];
+    uint32_t ctex=current_color_tex(m);
+    /* Never read the exact texture currently attached as color target (edr=61, vrd=38). */
+    if(!tex0 || (ctex!=0u && ctex==tex0))return -1;
+    if(tex0==m->last_dirty_tex)m->last_dirty_tex=0;
+    if(!sgfx_ui_context_refresh(context,tex0))return -1;
+    if(tex1) {
+        if(tex1==m->last_dirty_tex)m->last_dirty_tex=0;
+        if(!sgfx_ui_context_refresh(context,tex1))return -1;
+    }
+    int cur_u=unit(context);
+    st->prev_active=(cur_u>=0)?(GLenum)(GL_TEXTURE0+(unsigned)cur_u):GL_TEXTURE0;
+    st->prev_unit0_tex=m->texture_2d[0];
+    st->prev_unit1_tex=m->texture_2d[1];
+    glActiveTexture(GL_TEXTURE0);st->restored_active=true;
+    glBindTexture(GL_TEXTURE_2D,tex0);st->restored_unit0=true;
+    GLint tw=0,th=0;
+    glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_WIDTH,&tw);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_HEIGHT,&th);
+    float inv_w=(tw>0)?(1.0f/(float)tw):1.0f;
+    float inv_h=(th>0)?(1.0f/(float)th):1.0f;
+    static const float identity[16]={1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    const float *mat=m->has_last_matrix?m->last_matrix:identity;
+    unsigned fn=ugg_ca_current_function();
+    float vals[20];uint8_t vcnt=0;
+    bool has_vals=ugg_ca_get_uniforms(fn,vals,&vcnt);
+    GLuint prog=0;
+    const char *mode_name="plain";
+    if(fn==28u && has_vals && vcnt==8u) { /* ds8: 8x downsample 16-tap box blur */
+        if(!m->ca_box) {
+            m->ca_box=ca_build_prog(ca_box_fs,"ds8");
+            if(m->ca_box) {
+                m->ca_box_mat=glGetUniformLocation(m->ca_box,"vertex_matrix");
+                m->ca_box_inv=glGetUniformLocation(m->ca_box,"u_tex_inv");
+                m->ca_box_pl=glGetUniformLocation(m->ca_box,"places");
+                glUseProgram(m->ca_box);glUniform1i(glGetUniformLocation(m->ca_box,"texture0"),0);
+            }
+        }
+        if(m->ca_box) {
+            prog=m->ca_box;mode_name="ds8";
+            glUseProgram(prog);
+            glUniformMatrix4fv(m->ca_box_mat,1,0,mat);
+            glUniform2f(m->ca_box_inv,inv_w,inv_h);
+            glUniform2fv(m->ca_box_pl,4,vals);
+        }
+    } else if(fn==40u && has_vals && vcnt==8u) { /* sb3: 4-tap shadow blur */
+        if(!m->ca_blur4) {
+            m->ca_blur4=ca_build_prog(ca_blur4_fs,"sb3");
+            if(m->ca_blur4) {
+                m->ca_blur4_mat=glGetUniformLocation(m->ca_blur4,"vertex_matrix");
+                m->ca_blur4_inv=glGetUniformLocation(m->ca_blur4,"u_tex_inv");
+                m->ca_blur4_pl=glGetUniformLocation(m->ca_blur4,"places");
+                glUseProgram(m->ca_blur4);glUniform1i(glGetUniformLocation(m->ca_blur4,"texture0"),0);
+            }
+        }
+        if(m->ca_blur4) {
+            prog=m->ca_blur4;mode_name="sb3";
+            glUseProgram(prog);
+            glUniformMatrix4fv(m->ca_blur4_mat,1,0,mat);
+            glUniform2f(m->ca_blur4_inv,inv_w,inv_h);
+            glUniform2fv(m->ca_blur4_pl,4,vals);
+        }
+    } else if(fn==20u && has_vals && vcnt==20u) { /* c4p: premultiplied colorMatrix */
+        if(!m->ca_masking) {
+            m->ca_masking=ca_build_prog(ca_masking_fs,"c4p");
+            if(m->ca_masking) {
+                m->ca_mask_mat=glGetUniformLocation(m->ca_masking,"vertex_matrix");
+                m->ca_mask_inv=glGetUniformLocation(m->ca_masking,"u_tex_inv");
+                m->ca_mask_col=glGetUniformLocation(m->ca_masking,"colours");
+                glUseProgram(m->ca_masking);glUniform1i(glGetUniformLocation(m->ca_masking,"texture0"),0);
+            }
+        }
+        if(m->ca_masking) {
+            prog=m->ca_masking;mode_name="c4p";
+            glUseProgram(prog);
+            glUniformMatrix4fv(m->ca_mask_mat,1,0,mat);
+            glUniform2f(m->ca_mask_inv,inv_w,inv_h);
+            glUniform4fv(m->ca_mask_col,5,vals);
+        }
+    } else if(fn==45u && has_vals && vcnt==20u && ctex!=0u) { /* vcm: vibrantColorMatrix */
+        if(!m->ca_vibrant) {
+            m->ca_vibrant=ca_build_prog(ca_vibrant_fs,"vcm");
+            if(m->ca_vibrant) {
+                m->ca_vib_mat=glGetUniformLocation(m->ca_vibrant,"vertex_matrix");
+                m->ca_vib_inv=glGetUniformLocation(m->ca_vibrant,"u_tex_inv");
+                m->ca_vib_fbinv=glGetUniformLocation(m->ca_vibrant,"u_fb_inv");
+                m->ca_vib_col=glGetUniformLocation(m->ca_vibrant,"colours");
+                glUseProgram(m->ca_vibrant);
+                glUniform1i(glGetUniformLocation(m->ca_vibrant,"texture0"),0);
+                glUniform1i(glGetUniformLocation(m->ca_vibrant,"behind_tex"),1);
+            }
+        }
+        if(m->ca_vibrant) {
+            glActiveTexture(GL_TEXTURE0+1);st->restored_unit1=true;
+            glBindTexture(GL_TEXTURE_2D,ctex);
+            GLint fbw=0,fbh=0;
+            glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_WIDTH,&fbw);
+            glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_HEIGHT,&fbh);
+            if(fbw>0 && fbh>0 && fbw<=4096 && fbh<=4096) {
+                if(!m->ca_behind_tex)glGenTextures(1,&m->ca_behind_tex);
+                glBindTexture(GL_TEXTURE_2D,m->ca_behind_tex);
+                if(m->ca_behind_w!=(uint32_t)fbw || m->ca_behind_h!=(uint32_t)fbh) {
+                    GLint saved_pbo=0;
+                    glGetIntegerv(0x88efu/*GL_PIXEL_UNPACK_BUFFER_BINDING*/,&saved_pbo);
+                    if(saved_pbo)glBindBuffer(0x88ecu/*GL_PIXEL_UNPACK_BUFFER*/,0);
+                    glTexImage2D(GL_TEXTURE_2D,0,0x8058/*GL_RGBA8*/,fbw,fbh,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+                    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+                    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+                    if(saved_pbo)glBindBuffer(0x88ecu,(GLuint)saved_pbo);
+                    m->ca_behind_w=(uint32_t)fbw;m->ca_behind_h=(uint32_t)fbh;
+                }
+                GLint cx=0,cy=0,cw=fbw,ch=fbh;
+                if(glIsEnabled(GL_SCISSOR_TEST)) {
+                    GLint sb[4]={0,0,0,0};glGetIntegerv(GL_SCISSOR_BOX,sb);
+                    GLint x0=sb[0]<0?0:sb[0],y0=sb[1]<0?0:sb[1];
+                    GLint x1=sb[0]+sb[2]>fbw?fbw:sb[0]+sb[2];
+                    GLint y1=sb[1]+sb[3]>fbh?fbh:sb[1]+sb[3];
+                    cx=x0;cy=y0;cw=x1-x0;ch=y1-y0;
+                }
+                if(cw>0 && ch>0) {
+                    GLint saved_rfbo=0,draw_fbo=0;
+                    glGetIntegerv(0x8caau/*GL_READ_FRAMEBUFFER_BINDING*/,&saved_rfbo);
+                    glGetIntegerv(0x8ca6u/*GL_DRAW_FRAMEBUFFER_BINDING*/,&draw_fbo);
+                    if(draw_fbo!=saved_rfbo)glBindFramebuffer(0x8ca8u/*GL_READ_FRAMEBUFFER*/,(GLuint)draw_fbo);
+                    glCopyTexSubImage2D(GL_TEXTURE_2D,0,cx,cy,cx,cy,cw,ch);
+                    if(draw_fbo!=saved_rfbo)glBindFramebuffer(0x8ca8u,(GLuint)saved_rfbo);
+                    prog=m->ca_vibrant;mode_name="vcm";
+                    glUseProgram(prog);
+                    glUniformMatrix4fv(m->ca_vib_mat,1,0,mat);
+                    glUniform2f(m->ca_vib_inv,inv_w,inv_h);
+                    glUniform2f(m->ca_vib_fbinv,1.0f/(float)fbw,1.0f/(float)fbh);
+                    glUniform4fv(m->ca_vib_col,5,vals);
+                    if(glIsEnabled(GL_BLEND)) {glDisable(GL_BLEND);st->restored_blend=true;}
+                }
+            }
+            if(!prog) {
+                /* Do not fall back to drawing the raw vibrant mask as a red veil. */
+                glUseProgram(0);
+                if(st->restored_unit1) {glActiveTexture(GL_TEXTURE0+1);glBindTexture(GL_TEXTURE_2D,st->prev_unit1_tex);}
+                if(st->restored_unit0) {glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,st->prev_unit0_tex);}
+                if(st->restored_active)glActiveTexture(st->prev_active);
+                return -1;
+            }
+        }
+    }
+    if(!prog) {
+        GLint rows=0;
+        if(tex1) {
+            glActiveTexture(GL_TEXTURE0+1);st->restored_unit1=true;
+            glBindTexture(GL_TEXTURE_2D,tex1);
+            glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_HEIGHT,&rows);
+        }
+        if(rows==1) {
+            if(!m->ca_table) {
+                m->ca_table=ca_build_prog(ca_table_fs,"table");
+                if(m->ca_table) {
+                    m->ca_table_mat=glGetUniformLocation(m->ca_table,"vertex_matrix");
+                    m->ca_table_inv=glGetUniformLocation(m->ca_table,"u_tex_inv");
+                    glUseProgram(m->ca_table);
+                    glUniform1i(glGetUniformLocation(m->ca_table,"texture0"),0);
+                    glUniform1i(glGetUniformLocation(m->ca_table,"table"),1);
+                }
+            }
+            if(m->ca_table) {
+                prog=m->ca_table;mode_name="table";
+                glUseProgram(prog);
+                glUniformMatrix4fv(m->ca_table_mat,1,0,mat);
+                glUniform2f(m->ca_table_inv,inv_w,inv_h);
+            }
+        } else {
+            if(!m->ca_plain) {
+                m->ca_plain=ca_build_prog(ca_plain_fs,"plain");
+                if(m->ca_plain) {
+                    m->ca_plain_mat=glGetUniformLocation(m->ca_plain,"vertex_matrix");
+                    m->ca_plain_inv=glGetUniformLocation(m->ca_plain,"u_tex_inv");
+                    m->ca_plain_texed=glGetUniformLocation(m->ca_plain,"textured");
+                    glUseProgram(m->ca_plain);
+                    glUniform1i(glGetUniformLocation(m->ca_plain,"texture0"),0);
+                }
+            }
+            if(m->ca_plain) {
+                prog=m->ca_plain;mode_name="plain";
+                glUseProgram(prog);
+                glUniformMatrix4fv(m->ca_plain_mat,1,0,mat);
+                glUniform2f(m->ca_plain_inv,inv_w,inv_h);
+                glUniform1f(m->ca_plain_texed,1.0f);
+            }
+        }
+    }
+    if(!prog) {
+        m->ca_progs_failed=true;
+        if(st->restored_unit1) {glActiveTexture(GL_TEXTURE0+1);glBindTexture(GL_TEXTURE_2D,st->prev_unit1_tex);}
+        if(st->restored_unit0) {glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,st->prev_unit0_tex);}
+        if(st->restored_active)glActiveTexture(st->prev_active);
+        return -1;
+    }
+    for(GLuint i=0;i<3u;i++) {
+        glGetVertexAttribiv(i,GL_VERTEX_ATTRIB_ARRAY_ENABLED,&st->att[i]);
+        if(!st->att[i])glEnableVertexAttribArray(i);
+    }
+    {
+        static uint64_t seen_lo,seen_hi;
+        unsigned k=fn<96u?fn:95u;
+        uint64_t *slot=(k<64u)?&seen_lo:&seen_hi;
+        uint64_t bit=1ull<<(k&63u);
+        if(!(*slot & bit)) {
+            *slot|=bit;
+            fprintf(stderr,"UGG CA ZERO: fn=%u vals=%u tex0=%u(%dx%d) tex1=%u ctex=%u mode=%s\n",
+                fn,(unsigned)vcnt,tex0,(int)tw,(int)th,tex1,ctex,mode_name);
+            (void)fflush(stderr);
+        }
+    }
+    st->active=true;
+    return 1;
+}
+static void ca_zero_draw_end(const struct ca_zero_state *st)
+{
+    if(!st || !st->active)return;
+    for(GLuint i=0;i<3u;i++) {
+        if(!st->att[i])glDisableVertexAttribArray(i);
+    }
+    if(st->restored_unit1) {glActiveTexture(GL_TEXTURE0+1);glBindTexture(GL_TEXTURE_2D,st->prev_unit1_tex);}
+    if(st->restored_unit0) {glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,st->prev_unit0_tex);}
+    if(st->restored_active)glActiveTexture(st->prev_active);
+    if(st->restored_blend)glEnable(GL_BLEND);
+    glUseProgram(0);
+}
 void sgfx_ui_DrawArrays(void *context,GLenum mode,GLint first,GLsizei count)
-{if(before_draw(context)) {glDrawArrays(mode,first,count);after_draw(context);}}
+{
+    struct ca_zero_state zst;
+    int zr=ca_zero_draw_begin(context,&zst);
+    if(zr>0) {glDrawArrays(mode,first,count);ca_zero_draw_end(&zst);after_draw(context);}
+    else if(zr==0 && before_draw(context)) {glDrawArrays(mode,first,count);after_draw(context);}
+}
 void sgfx_ui_DrawElements(void *context,GLenum mode,GLsizei count,GLenum type,const void *indices)
-{if(before_draw(context)) {glDrawElements(mode,count,type,indices);after_draw(context);}}
+{
+    struct ca_zero_state zst;
+    int zr=ca_zero_draw_begin(context,&zst);
+    if(zr>0) {glDrawElements(mode,count,type,indices);ca_zero_draw_end(&zst);after_draw(context);}
+    else if(zr==0 && before_draw(context)) {glDrawElements(mode,count,type,indices);after_draw(context);}
+}
 void sgfx_ui_DrawArraysInstanced(void *context,GLenum mode,GLint first,GLsizei count,GLsizei instances)
 {if(before_draw(context)) {glDrawArraysInstanced(mode,first,count,instances);after_draw(context);}}
 void sgfx_ui_DrawElementsInstanced(void *context,GLenum mode,GLsizei count,GLenum type,const void *indices,GLsizei instances)
@@ -599,7 +1046,12 @@ void sgfx_ui_ClearBufferfv(void *context,GLenum buffer,GLint draw,const GLfloat 
 void sgfx_ui_ClearBufferfi(void *context,GLenum buffer,GLint draw,GLfloat depth,GLint stencil)
 {if(sgfx_ui_bind(context)) {glClearBufferfi(buffer,draw,depth,stencil);after_draw(context);}}
 void sgfx_ui_DrawRangeElements(void *context,GLenum mode,GLuint start,GLuint end,GLsizei count,GLenum type,const void *indices)
-{if(before_draw(context)) {glDrawRangeElements(mode,start,end,count,type,indices);after_draw(context);}}
+{
+    struct ca_zero_state zst;
+    int zr=ca_zero_draw_begin(context,&zst);
+    if(zr>0) {glDrawRangeElements(mode,start,end,count,type,indices);ca_zero_draw_end(&zst);after_draw(context);}
+    else if(zr==0 && before_draw(context)) {glDrawRangeElements(mode,start,end,count,type,indices);after_draw(context);}
+}
 void sgfx_ui_BlitFramebufferEXT(void *context,GLint srcX0,GLint srcY0,GLint srcX1,GLint srcY1,
     GLint dstX0,GLint dstY0,GLint dstX1,GLint dstY1,GLbitfield mask,GLenum filter)
 {

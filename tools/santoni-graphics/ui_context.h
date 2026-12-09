@@ -5,7 +5,8 @@
 #include "ui_surface.h"
 #define SGFX_UI_SLOTS 1036u
 #define SGFX_UI_CONTEXTS 32u
-#define SGFX_UI_TEXTURES 512u
+#define SGFX_UI_TEXTURES 2048u
+#define SGFX_UI_TEX_FAST 8192u
 #define SGFX_UI_TEXTURE_BUDGET (96u*1024u*1024u)
 #define SGFX_UI_TEXTURE_KEEP (64u*1024u*1024u)
 struct sgfx_ui_context;

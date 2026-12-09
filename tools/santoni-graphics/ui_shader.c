@@ -81,14 +81,16 @@ char *sgfx_ui_shader_source_multi(int32_t count,const char *const *parts,const i
     size_t pos=0;for(int32_t i=0;i<count;i++) {memcpy(source+pos,parts[i],sizes[i]);pos+=sizes[i];}source[bytes]=0;
     strip_half_suffix(source,bytes);
     size_t at=0,scan=0;struct token token={0};bool modern=false;
-    /* Insert after leading preprocessor lines, leaving #version first and
-     * extension directives ahead of the new uniform declaration. */
+    /* Insert right after leading #version / #extension lines so definitions
+     * never land inside an #ifdef block and #version remains first. */
     while(next(source,bytes,&scan,&token) && token.bytes) {
         if(!equal(source,token,"#"))break;
         struct token directive={0};if(!next(source,bytes,&scan,&directive))goto bad;
         if(equal(source,directive,"version")) {
             size_t number=scan;while(number<bytes && space(source[number]))number++;
             modern=number+3<=bytes && !memcmp(source+number,"300",3);
+        } else if(!equal(source,directive,"extension")) {
+            break;
         }
         while(scan<bytes && source[scan]!='\n')scan++;
         if(scan<bytes)scan++;at=scan;
@@ -115,13 +117,19 @@ char *sgfx_ui_shader_source_multi(int32_t count,const char *const *parts,const i
     }
     if(scan<bytes)goto bad; /* Unterminated comment, never partial metadata. */
     *out_count=n_rect;
-    if(!n_rect)return source;
+    static const char highp_defs[]="#define lowp highp\n#define mediump highp\n";
+    if(!n_rect) {
+        size_t hp=sizeof(highp_defs)-1u;
+        char *out=malloc(bytes+hp+1u);if(!out)goto bad;
+        memcpy(out,source,at);memcpy(out+at,highp_defs,hp);
+        memcpy(out+at+hp,source+at,bytes-at+1u);free(source);return out;
+    }
     if(strstr(source,"sgfx_rect_scale") || strstr(source,"sgfx_rect_project"))goto bad;
-    char decls[1024];size_t decls_len=0;
+    char decls[1152];size_t decls_len=0;
     if(n_rect==1) {
         const char *prefix=modern?
-            "#define sampler2DRect sampler2D\n#define texture2DRect(s,c) texture(s,(c)*sgfx_rect_scale)\nuniform highp vec2 sgfx_rect_scale;\n":
-            "#define sampler2DRect sampler2D\n#define texture2DRect(s,c) texture2D(s,(c)*sgfx_rect_scale)\nuniform highp vec2 sgfx_rect_scale;\n";
+            "#define lowp highp\n#define mediump highp\n#define sampler2DRect sampler2D\n#define texture2DRect(s,c) texture(s,(c)*sgfx_rect_scale)\nuniform highp vec2 sgfx_rect_scale;\n":
+            "#define lowp highp\n#define mediump highp\n#define sampler2DRect sampler2D\n#define texture2DRect(s,c) texture2D(s,(c)*sgfx_rect_scale)\nuniform highp vec2 sgfx_rect_scale;\n";
         const char *projection=projected?(modern?
             "#define texture2DRectProj(s,c) textureProj(s,sgfx_rect_project(c))\n":
             "#define texture2DRectProj(s,c) texture2DProj(s,sgfx_rect_project(c))\n"):"";
@@ -137,6 +145,7 @@ char *sgfx_ui_shader_source_multi(int32_t count,const char *const *parts,const i
         memcpy(out+at+extra,source+at,bytes-at+1);free(source);return out;
     }
     decls_len+=(size_t)snprintf(decls+decls_len,sizeof(decls)-decls_len,
+        "#define lowp highp\n#define mediump highp\n"
         "#define sampler2DRect sampler2D\n"
         "#define texture2DRect(s,c) %s(s,(c)*sgfx_rect_scale_##s)\n"
         "uniform highp vec2 sgfx_rect_scale;\n"

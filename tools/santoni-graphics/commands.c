@@ -345,7 +345,11 @@ uint32_t sgfx_submit_commands(struct sgfx_client *c,const struct sgpu_graphics_w
     for(unsigned i=nr;i<count;i++)output[i].handle=w->copy[output[i].handle].mirror->handle;
     for(unsigned i=0;i<nh;i++) {
         struct sgfx_bo *b=w->handle_bos[i];
-        if(b->bytes>(32u*1024u) && !b->cpu_dirty)ids[i]|=SGPU_GRAPHICS_HANDLE_SKIP_CLEAN;
+        /* Only skip dc cvac for large (>1 MiB) GPU-owned targets/textures that
+         * were not CPU-written. Keep Mesa's 256 KiB stream_uploader and all
+         * small/medium textures/buffers always cache-cleaned to avoid stale
+         * vertices, uniforms, or glyph tiles. */
+        if(b->bytes>(1024u*1024u) && !b->cpu_dirty)ids[i]|=SGPU_GRAPHICS_HANDLE_SKIP_CLEAN;
     }
 #if defined(__APPLE__)
     uint64_t t_ioctl=command_now_us();

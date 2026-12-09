@@ -62,17 +62,21 @@ static bool lock_surface(void *opaque,bool write,struct sgfx_ui_surface *out,uin
         return true;
     }
     size_t stride=IOSurfaceGetBytesPerRow(surface),bpe=IOSurfaceGetBytesPerElement(surface);
-    if(fmt==SGFX_UI_WRAPPED) {
+    bool wrapped=(fmt==SGFX_UI_WRAPPED);
+    if(wrapped) {
         if(bpe==1u)fmt=SGFX_UI_A008;
         else if(bpe==2u)fmt=SGFX_UI_LA08;
         else if(bpe==8u)fmt=SGFX_UI_RGHA;
     }
-    size_t want_bpe=(fmt==SGFX_UI_A008)?1u:(fmt==SGFX_UI_LA08)?2u:(fmt==SGFX_UI_RGHA)?8u:4u;
+    size_t want_bpe=(fmt==SGFX_UI_A008 || fmt==SGFX_UI_L008)?1u:
+        (fmt==SGFX_UI_LA08 || fmt==SGFX_UI_2C08 || fmt==SGFX_UI_L00H ||
+         fmt==SGFX_UI_L016 || fmt==SGFX_UI_R565 || fmt==SGFX_UI_B565)?2u:
+        (fmt==SGFX_UI_RGHA)?8u:4u;
     if(stride>UINT32_MAX || planes>1 || bpe!=want_bpe)return true;
     *out=(struct sgfx_ui_surface){
         .base=base,.allocation_bytes=alloc,.offset=0,
         .width=(uint32_t)width,.height=(uint32_t)height,.stride=(uint32_t)stride,
-        .format=fmt,.flip_y=false,.alpha_first=false
+        .format=fmt,.flip_y=false,.alpha_first=false,.is_wrapped=wrapped
     };
     return true;
 }
@@ -323,9 +327,11 @@ static bool texture_surface(id self,SEL command,IOSurfaceRef surface,unsigned lo
     if(!c)return ((bool (*)(id,SEL,IOSurfaceRef,unsigned long,unsigned long,uint32_t,uint32_t,
         unsigned long,unsigned long,uint32_t,bool))original_tex)(self,command,surface,target,internal,width,height,format,type,plane,inverted);
     bool int_ok=(internal==GL_RGBA || internal==GL_RGBA8 || internal==GL_BGRA || internal==GL_RGB ||
-        internal==0x1906 || internal==0x1909 || internal==0x190a || internal==0x881a ||
-        internal==0x8051 || internal==0x8059 || internal==0x8229 || internal==0x822b ||
-        internal==0x8c42 || internal==0x8c43 || internal==0x8d62);
+        internal==0x1903 || internal==0x1906 || internal==0x1909 || internal==0x190a ||
+        internal==0x803c || internal==0x8040 || internal==0x8045 || internal==0x8051 ||
+        internal==0x8058 || internal==0x8059 || internal==0x8227 || internal==0x8229 ||
+        internal==0x822a || internal==0x822b || internal==0x822d || internal==0x822f ||
+        internal==0x881a || internal==0x8c42 || internal==0x8c43 || internal==0x8d62);
     bool fmt_ok=(format==GL_RGBA || format==GL_BGRA || format==GL_RGB ||
         format==0x1906 || format==0x1909 || format==0x190a ||
         format==0x1903 || format==0x8227 || format==0x8c42);

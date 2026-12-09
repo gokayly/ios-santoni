@@ -11,14 +11,14 @@ static uint64_t ui_ctx_now_us(void)
     return (mach_absolute_time()*tb.numer)/(tb.denom*1000ull);
 }
 #endif
-struct imported_texture {uint32_t name,seed,last_used,gl_format,gl_type;size_t resident;void *surface;
-    bool inverted,dirty,evicted,target;struct sgfx_ui_context *producer;};
+struct imported_texture {uint32_t name,seed,last_used,hash_frame,gl_format,gl_type;size_t resident;uint64_t content_hash;void *surface;
+    bool inverted,dirty,evicted,target,wrapped;struct sgfx_ui_context *producer;};
 struct sgfx_ui_group {
     bool used,live;
     uint32_t references,first_failure,first_slot,frame;
     struct sgfx_ui_surface_ops surface;
     struct imported_texture texture[SGFX_UI_TEXTURES];
-    uint16_t tex_slot[1024]; /* 1-based slot index for O(1) find() on GL names < 1024 */
+    uint16_t tex_slot[SGFX_UI_TEX_FAST]; /* 1-based slot index for O(1) find() on GL names < SGFX_UI_TEX_FAST */
 };
 struct sgfx_ui_context {
     struct sgfx_ui_macro macro; /* Exact {rctx,dispatch[1036]} GLI prefix. */
@@ -173,7 +173,7 @@ bool sgfx_ui_context_fail(struct sgfx_ui_context *c,unsigned why,uint32_t slot)
 static struct imported_texture *find(struct sgfx_ui_context *c,uint32_t name)
 {
     if(!name)return NULL;
-    if(name<1024u) {
+    if(name<SGFX_UI_TEX_FAST) {
         uint16_t slot=c->group->tex_slot[name];
         if(!slot)return NULL;
         struct imported_texture *t=&c->group->texture[slot-1u];
@@ -181,6 +181,28 @@ static struct imported_texture *find(struct sgfx_ui_context *c,uint32_t name)
     }
     for(unsigned i=0;i<SGFX_UI_TEXTURES;i++)if(c->group->texture[i].name==name)return &c->group->texture[i];
     return NULL;
+}
+static uint64_t surface_content_hash(const struct sgfx_ui_surface *s)
+{
+    if(!s || !s->base || !s->width || !s->height || s->offset>=s->allocation_bytes)return 0;
+    size_t avail=s->allocation_bytes-s->offset;
+    size_t span=(size_t)s->stride*s->height;
+    if(span>avail)span=avail;
+    if(!span || span>(512u*1024u))return 0;
+    size_t step=(span<=(128u*1024u))?8u:64u;
+    const uint8_t *p=s->base+s->offset;
+    uint64_t sum=(uint64_t)span ^ ((uint64_t)s->width<<32) ^ (uint64_t)s->height;
+    for(size_t at=0;at+8u<=span;at+=step) {
+        uint64_t w=0;memcpy(&w,p+at,8u);
+        sum=(sum^w)*0x9e3779b97f4a7c15ull;
+        sum^=sum>>29;
+    }
+    if(span>=8u) {
+        uint64_t tail=0;memcpy(&tail,p+span-8u,8u);
+        sum=(sum^tail)*0x9e3779b97f4a7c15ull;
+        sum^=sum>>29;
+    }
+    return sum?sum:1ull;
 }
 static bool transfer_ex(struct sgfx_ui_context *c,struct imported_texture *t,bool output,bool force,unsigned src)
 {
@@ -193,6 +215,19 @@ static bool transfer_ex(struct sgfx_ui_context *c,struct imported_texture *t,boo
     surface.gl_format=t->gl_format;
     surface.gl_type=t->gl_type;
     bool selected=false,ok=sgfx_ui_surface_valid(&surface,&packed);
+    if(!ok && !output) {
+        bool unlocked=c->surface.unlock(t->surface,false,&seed);
+        if(!unlocked)c->report.unlock_failed=true;
+        static unsigned unsup_seen;
+        if(++unsup_seen<=16u) {
+            fprintf(stderr,"UGG EAGL: skipping unsupported input surface #%u %ux%u fmt=0x%08x stride=%u gl=0x%x/0x%x\n",
+                unsup_seen,surface.width,surface.height,surface.format,surface.stride,surface.gl_format,surface.gl_type);
+            (void)fflush(stderr);
+        }
+        return false;
+    }
+    uint64_t hash=0;
+    if(ok && !output && (surface.is_wrapped || t->wrapped))hash=surface_content_hash(&surface);
     if(ok && (output || force || seed!=t->seed)) {
         selected=c->backend.select(c->backend.context,t->name,output,&saved);ok=selected;
         if(ok)ok=output?sgfx_ui_commit(&c->backend.transfer,&surface,&sequence):
@@ -209,7 +244,11 @@ static bool transfer_ex(struct sgfx_ui_context *c,struct imported_texture *t,boo
     if(!ok || !unlocked)return failure(c,SGFX_UI_TRANSFER,0);
     t->seed=seed;
     t->last_used=c->group->frame;
-    if(!output) {t->evicted=false;t->resident=t->target?0:packed;}
+    if(!output) {
+        t->evicted=false;t->resident=t->target?0:packed;
+        if(surface.is_wrapped)t->wrapped=true;
+        if(t->wrapped) {t->content_hash=hash;t->hash_frame=c->group->frame;}
+    }
     else {
         t->dirty=false;t->producer=NULL;t->target=true;t->resident=0;c->report.frames++;c->report.sequence=sequence;
         if(src==0u)c->prof_src_flush++;
@@ -260,13 +299,27 @@ bool sgfx_ui_context_attach_fmt(struct sgfx_ui_context *c,uint32_t name,void *su
     struct imported_texture *t=find(c,name);
     if(t && t->dirty && !transfer(c,t,true,false))goto done;
     if(!t)for(unsigned i=0;i<SGFX_UI_TEXTURES;i++)if(!c->group->texture[i].name) {t=&c->group->texture[i];break;}
+    if(!t) {
+        /* Reclaim oldest non-dirty, non-target texture slot instead of poisoning the group. */
+        struct imported_texture *victim=NULL;
+        for(unsigned i=0;i<SGFX_UI_TEXTURES;i++) {
+            struct imported_texture *cand=&c->group->texture[i];
+            if(!cand->dirty && !cand->target && (!victim || cand->last_used<victim->last_used))victim=cand;
+        }
+        if(victim) {
+            if(victim->name<SGFX_UI_TEX_FAST)c->group->tex_slot[victim->name]=0;
+            if(victim->surface)c->surface.release(victim->surface);
+            memset(victim,0,sizeof(*victim));
+            t=victim;
+        }
+    }
     if(!t) {failure(c,SGFX_UI_CAPACITY,0);goto done;}
     struct imported_texture replacement={.name=name,.gl_format=gl_format,.gl_type=gl_type,.surface=surface,.inverted=inverted};
     c->surface.retain(surface);
     if(!transfer(c,&replacement,false,true)) {c->surface.release(surface);goto done;}
     if(t->surface)c->surface.release(t->surface);
     *t=replacement;
-    if(name<1024u)c->group->tex_slot[name]=(uint16_t)((unsigned)(t-c->group->texture)+1u);
+    if(name<SGFX_UI_TEX_FAST)c->group->tex_slot[name]=(uint16_t)((unsigned)(t-c->group->texture)+1u);
     ok=true;
 done:
     pthread_mutex_unlock(&registry);return ok;
@@ -290,7 +343,17 @@ bool sgfx_ui_context_refresh(struct sgfx_ui_context *c,uint32_t name)
                 ok=true;
             } else if(!t->dirty && !t->evicted && c->surface.get_seed &&
                 c->surface.get_seed(t->surface)==t->seed) {
-                ok=true;
+                bool changed=false;
+                if(t->wrapped && !t->target && t->hash_frame!=c->group->frame) {
+                    struct sgfx_ui_surface s={0};uint32_t cur_seed=0;
+                    if(c->surface.lock(t->surface,false,&s,&cur_seed)) {
+                        uint64_t h=surface_content_hash(&s);
+                        (void)c->surface.unlock(t->surface,false,&cur_seed);
+                        t->hash_frame=c->group->frame;
+                        if(h && h!=t->content_hash)changed=true;
+                    }
+                }
+                ok=changed?transfer_ex(c,t,false,true,2u):true;
             } else {
                 ok=(!t->dirty || transfer_ex(c,t,true,false,2u)) && transfer_ex(c,t,false,t->evicted,2u);
             }
@@ -347,7 +410,7 @@ bool sgfx_ui_context_forget(struct sgfx_ui_context *c,uint32_t name)
     if(ok) {struct imported_texture *t=find(c,name);if(t) {
         ok=!t->dirty || transfer(c,t,true,false);
         if(ok) {
-            if(name<1024u)c->group->tex_slot[name]=0;
+            if(name<SGFX_UI_TEX_FAST)c->group->tex_slot[name]=0;
             c->surface.release(t->surface);memset(t,0,sizeof(*t));
         }
     }}

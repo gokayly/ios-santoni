@@ -9,10 +9,21 @@
 #include <stdint.h>
 #define SGFX_UI_WRAPPED 0u
 #define SGFX_UI_BGRA 0x42475241u
+#define SGFX_UI_RGBA 0x52474241u
+#define SGFX_UI_ARGB 0x41524742u
+#define SGFX_UI_ABGR 0x41424752u
+#define SGFX_UI_BGRX 0x42475258u
+#define SGFX_UI_RGBX 0x52474258u
 #define SGFX_UI_B3A8 0x62336138u
 #define SGFX_UI_W30R 0x77333072u
 #define SGFX_UI_A008 0x41303038u
+#define SGFX_UI_L008 0x4c303038u
 #define SGFX_UI_LA08 0x4c413038u
+#define SGFX_UI_2C08 0x32433038u
+#define SGFX_UI_L00H 0x4c303068u
+#define SGFX_UI_L016 0x4c303136u
+#define SGFX_UI_R565 0x4c353635u
+#define SGFX_UI_B565 0x42353635u
 #define SGFX_UI_RGHA 0x52476841u
 #define SGFX_UI_MAX_BYTES (16u*1024u*1024u)
 struct sgfx_ui_surface {
@@ -21,6 +32,7 @@ struct sgfx_ui_surface {
     uint32_t width,height,stride,format;
     bool flip_y;
     bool alpha_first; /* legacy explicit ABGR override (A,B,G,R byte order) */
+    bool is_wrapped;  /* true when IOSurface pixel format is 0 (client memory wrap) */
     uint8_t *alpha_base;
     size_t alpha_offset,alpha_allocation_bytes;
     uint32_t alpha_stride;
@@ -41,6 +53,8 @@ struct sgfx_ui_transfer_ops {
     int (*read_bgra)(void *,uint32_t,uint32_t,uint32_t,uint8_t *);
     /* Optional wait for any in-flight async GPU batch before CPU upload/check. */
     bool (*wait_idle)(void *);
+    /* Optional direct RGBA16F half-float upload (preserves negative and >1.0 LUTs). */
+    int (*upload_rgha)(void *,uint32_t,uint32_t,uint32_t,const uint8_t *);
 };
 /* Apple BGR10_XR maps 8-bit SDR v to the exact XR code 384 + 2*v. */
 static inline uint8_t sgfx_ui_xr10_to_u8(uint32_t value)

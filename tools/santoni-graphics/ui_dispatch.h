@@ -48,6 +48,9 @@ void sgfx_ui_BlitFramebufferEXT(void *,GLint,GLint,GLint,GLint,GLint,GLint,GLint
 void sgfx_ui_DeleteFramebuffersEXT(void *,GLsizei,const GLuint *);
 void sgfx_ui_ShaderSourceARB(void *,GLhandleARB,GLsizei,const GLcharARB **,const GLint *);
 void sgfx_ui_LinkProgramARB(void *,GLhandleARB);
+void sgfx_ui_UseProgramObjectARB(void *,GLhandleARB);
+void sgfx_ui_UniformMatrix4fv(void *,GLint,GLsizei,GLboolean,const GLfloat *);
+void sgfx_ui_ActiveTexture(void *,GLenum);
 void sgfx_ui_DrawArrays(void *,GLenum,GLint,GLsizei);
 void sgfx_ui_DrawElements(void *,GLenum,GLsizei,GLenum,const void *);
 void sgfx_ui_DrawArraysInstanced(void *,GLenum,GLint,GLsizei,GLsizei);
