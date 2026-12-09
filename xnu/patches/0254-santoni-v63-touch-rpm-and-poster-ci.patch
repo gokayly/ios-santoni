@@ -1,0 +1,92 @@
+From: santoni-v63 <santoni@local>
+Subject: [PATCH 0254] santoni: v63 route touch RPM LDO votes via locked ugg_qcom_rpm_vote + inject CoreImage CPU loader into Poster/Wallpaper extensions
+
+- Route santoni_rpm_ldo() in bsd/dev/santoni_sdhci.c through ugg_qcom_rpm_vote()
+  (after masking GIC SPI 168 once) so Touch L10/L5, Wi-Fi Iris RF, and Audio
+  all share one mutex-locked RPM-SMD transport with zero stale-rx_remaining
+  failures.
+- Admit /System/Library/ExtensionKit/Extensions/,
+  /System/Library/PrivateFrameworks/Poster*, and
+  /System/Library/PrivateFrameworks/Wallpaper* in ugg_exec_wants_gpu_loader()
+  (bsd/kern/kern_exec.c) and gfx_ui_cpu_exec_allowed()
+  (iokit/Kernel/arm/SantoniGraphics.cpp) so CollectionsPoster and all iOS 16
+  wallpaper extensions get CoreImage CPU software rendering instead of blank
+  1x1 Metal fallback surfaces.
+
+---
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index 200429c..841a781 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -5008,8 +5008,8 @@ santoni_rpm_dump_region(const char *tag)
+  * qcom_smd_regulator with SWEN + UV keys.  rsc "ldoa", id = n.
+  * Only a complete reply received on the discovered SMD RX FIFO can ACK.
+  */
+-static bool
+-santoni_rpm_ldo(unsigned ldo, uint32_t uv)
++static bool __unused
++santoni_rpm_ldo_legacy(unsigned ldo, uint32_t uv)
+ {
+ 	if (!santoni_smd_open_channel()) {
+ 		return false;
+@@ -5054,6 +5054,27 @@ santoni_rpm_ldo(unsigned ldo, uint32_t uv)
+ 	return false;
+ }
+ 
++extern bool ugg_qcom_rpm_vote(uint32_t rsc, uint32_t rsc_id, uint32_t uv,
++    bool has_uv, uint32_t ma, const char *label);
++
++static bool
++santoni_rpm_ldo(unsigned ldo, uint32_t uv)
++{
++	static bool gic_masked;
++	if (!gic_masked) {
++		vm_offset_t gicd = ml_io_map(0x0b000000UL, 0x1000);
++		if (gicd) {
++			/* Mask GIC_SPI 168 (hwirq 200) so polled RPM replies never storm. */
++			*(volatile uint32_t *)(gicd + 0x180 + 4u * (200u / 32u)) =
++			    1u << (200u % 32u);
++		}
++		gic_masked = true;
++	}
++	const char *lbl = (ldo == 10u) ? "touch_L10" :
++	    ((ldo == 5u) ? "touch_L5" : "touch_L6");
++	return ugg_qcom_rpm_vote(RPM_RSC_LDOA, ldo, uv, true, 0u, lbl);
++}
++
+ struct santoni_touch_point {
+ 	int id;
+ 	int x, y;
+diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+index 37bdcca..504ed5d 100644
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -117,7 +117,10 @@ static bool __attribute__((noinline)) gfx_ui_cpu_exec_allowed(proc_t process)
+                     allowed=true;
+                 } else if(proc_getuid(process)==501 &&
+                     (strcmp(path,"/System/Library/CoreServices/SpringBoard.app/SpringBoard")==0 ||
+-                     strncmp(path,"/Applications/",14)==0)) {
++                     strncmp(path,"/Applications/",14)==0 ||
++                     strncmp(path,"/System/Library/ExtensionKit/Extensions/",40)==0 ||
++                     strncmp(path,"/System/Library/PrivateFrameworks/Poster",40)==0 ||
++                     strncmp(path,"/System/Library/PrivateFrameworks/Wallpaper",43)==0)) {
+                     allowed=true;
+                 }
+             }
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5594,9 +5594,12 @@ ugg_exec_wants_gpu_loader(struct image_params *imgp)
+ 	}
+ 	const char *exe = imgp->ip_strings + strlen(EXECUTABLE_KEY);
+ 	return strcmp(exe, "/usr/libexec/backboardd") == 0 ||
+ 	    strcmp(exe, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0 ||
+ 	    strcmp(exe, "/System/Library/CoreServices/iconservicesagent") == 0 ||
+-	    strncmp(exe, "/Applications/", 14) == 0;
++	    strncmp(exe, "/Applications/", 14) == 0 ||
++	    strncmp(exe, "/System/Library/ExtensionKit/Extensions/", 40) == 0 ||
++	    strncmp(exe, "/System/Library/PrivateFrameworks/Poster", 40) == 0 ||
++	    strncmp(exe, "/System/Library/PrivateFrameworks/Wallpaper", 43) == 0;
+ }
+ #endif
+ 
