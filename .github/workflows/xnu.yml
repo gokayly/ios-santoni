@@ -306,7 +306,7 @@ jobs:
 
   graphics_userspace:
     if: ${{ inputs.userspace_only == 'true' || inputs.userspace_only == 'mesa' || inputs.userspace_only == 'gles' || inputs.userspace_only == 'capture' }}
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -341,21 +341,26 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: 1
           HOMEBREW_NO_INSTALL_CLEANUP: 1
         run: |
-          brew install ninja bison flex llvm
+          brew install bison
           python3 -m venv out/mesa-build-venv
-          out/mesa-build-venv/bin/python -m pip install meson==1.7.2 Mako==1.3.9 PyYAML==6.0.2 packaging==25.0
+          out/mesa-build-venv/bin/python -m pip install ninja meson==1.7.2 Mako==1.3.9 PyYAML==6.0.2 packaging==25.0
+          ln -sf "$(xcrun --find objdump)" out/mesa-build-venv/bin/llvm-objdump
+          flex --version
+          "$(brew --prefix bison)/bin/bison" --version
+          out/mesa-build-venv/bin/ninja --version
+          out/mesa-build-venv/bin/llvm-objdump --version
       - name: Check serialized Mesa libdrm and frontend contracts
         if: ${{ inputs.userspace_only == 'gles' || inputs.userspace_only == 'capture' }}
         run: echo "Proceeding directly to Mesa Gallium IR3 GLES + Cortex-A53 ISA audit"
       - name: Link isolated iOS Mesa Gallium IR3 GLES
         if: ${{ inputs.userspace_only == 'gles' }}
         run: |
-          export PATH="$GITHUB_WORKSPACE/out/mesa-build-venv/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+          export PATH="$GITHUB_WORKSPACE/out/mesa-build-venv/bin:$(brew --prefix bison)/bin:$PATH"
           python3 tools/build_santoni_graphics_gles.py --mesa out/mesa-a505 --output out/graphics-gles --eagl --ui-loader
       - name: Screen complete EAGL and loader code for Cortex-A53
         if: ${{ inputs.userspace_only == 'gles' }}
         run: |
-          export PATH="$(brew --prefix llvm)/bin:$PATH"
+          export PATH="$GITHUB_WORKSPACE/out/mesa-build-venv/bin:$PATH"
           python3 tools/check_santoni_graphics_library.py out/graphics-gles/libsantoni-eagl.dylib --output out/graphics-gles/library-cpu-audit
           python3 tools/check_santoni_graphics_library.py out/graphics-gles/libsantoni-ui-loader.dylib --output out/graphics-gles/loader-cpu-audit
           python3 -m tools.check_santoni_ui_loader --eagl out/graphics-gles/libsantoni-eagl.dylib --loader out/graphics-gles/libsantoni-ui-loader.dylib --eagl-cpu out/graphics-gles/library-cpu-audit/report.json --loader-cpu out/graphics-gles/loader-cpu-audit/report.json --build out/graphics-gles/build.json --output out/graphics-gles/loader-binding.json
@@ -364,7 +369,7 @@ jobs:
         env:
           SANTONI_CAPTURE_UI_REQUEST: ${{ inputs.capture_ui }}
         run: |
-          export PATH="$GITHUB_WORKSPACE/out/mesa-build-venv/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+          export PATH="$GITHUB_WORKSPACE/out/mesa-build-venv/bin:$(brew --prefix bison)/bin:$PATH"
           args=()
           if [ "$SANTONI_CAPTURE_UI_REQUEST" = "true" ]; then args+=(--ui-profile); fi
           python3 tools/build_santoni_graphics_capture.py --mesa out/mesa-a505 --output out/graphics-capture --width 720 --height 1280 "${args[@]}"
